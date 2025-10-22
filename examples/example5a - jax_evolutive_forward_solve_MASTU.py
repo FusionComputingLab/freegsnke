@@ -40,8 +40,8 @@ from freegsnke.jtor_update import ConstrainPaxisIp
 # Diverted plasma
 profiles = ConstrainPaxisIp(
     eq=eq,
-    paxis=8e3,
-    Ip=6e5,
+    paxis=8.1e3,
+    Ip=6.2e5,
     fvac=0.5,
     alpha_m=1.8,
     alpha_n=1.2
@@ -60,18 +60,39 @@ from freegsnke import GSstaticsolver
 GSStaticSolver = GSstaticsolver.NKGSsolver(eq)
 
 # load the coil currents
-import pickle
-with open('simple_diverted_currents_PaxisIp.pk', 'rb') as f:
-# with open('simple_limited_currents_PaxisIp.pk', 'rb') as f:
+# import pickle
+# with open('simple_diverted_currents_PaxisIp.pk', 'rb') as f:
+# # with open('simple_limited_currents_PaxisIp.pk', 'rb') as f:
 
-    currents_dict = pickle.load(f)
+#     currents_dict = pickle.load(f)
     
-# assign currents to the eq object
-for key in currents_dict.keys():
-    eq.tokamak[key].current = currents_dict[key]
+# # assign currents to the eq object
+# # assign currents to the eq object
+# for key in currents_dict.keys():
+#     eq.tokamak.set_coil_current(coil_label=key, current_value=currents_dict[key])
     
-eq.tokamak.getCurrents()
+# eq.tokamak.getCurrents()
+    
 eq1=deepcopy(eq)
+
+# set coil currents (these were found using the virtual circuits example)
+current_values = {'Solenoid': 5000.0,
+ 'PX': 4664.8264042905585,
+ 'D1': 4817.449859117131,
+ 'D2': 1234.1293690145924,
+ 'D3': 1369.133338804566,
+ 'Dp': -905.4445404924389,
+ 'D5': 3757.2659244120455,
+ 'D6': -675.5868544077532,
+ 'D7': -94.84095712236905,
+ 'P4': -3536.0809826602153,
+ 'P5': -4568.000388616427,
+ 'P6': 0.0005793038603228533,
+}
+
+for key in current_values.keys():
+    eq.tokamak.set_coil_current(coil_label=key, current_value=current_values[key])
+
 
 #call the solver
 t1=timer()
@@ -79,7 +100,7 @@ GSStaticSolver.solve(
     eq=eq,
     profiles=profiles,
     constrain=None,
-    target_relative_tolerance=1e-4,
+    target_relative_tolerance=1e-8,
     max_solving_iterations=50,
     verbose=True
     )
@@ -93,8 +114,8 @@ jLimiter = limiter_func.Limiter_handler(eq, eq.tokamak.limiter)
 from freegsnke.jaxify.jtor import JConstrainPaxisIp, JLao85
 
 jProfile = JConstrainPaxisIp(
-    paxis=8e3,
-    Ip=6e5,
+    paxis=8.1e3,
+    Ip=6.2e5,
     fvac=0.5,
     alpha_m=1.8,
     alpha_n=1.2
@@ -141,7 +162,7 @@ psi_j=jGS.solve(
     eq.psi(),
     jProfilePars,
     jcurr,
-    target_relative_tolerance=1e-6,
+    target_relative_tolerance=1e-8,
     use_newton=False,
     verbose=True)
 print("time Jax GS solve=",timer()-t1)
@@ -169,9 +190,11 @@ stepping = nonlinear_solve.nl_solver(
     GSStaticSolver=GSStaticSolver,
     full_timestep=5e-4, 
     plasma_resistivity=1e-6,
-    max_mode_frequency=10**5.0,
+    max_mode_frequency=10**10.0,
     threshold_dIy_dI=1.0,
     min_dIy_dI=0.0,
+    force_core_mask_linearization=True,
+    mode_removal=False,
 )
 
 from freegsnke.jaxify import nonlinear_solve, linear_solve
@@ -182,7 +205,7 @@ Jstepping = nonlinear_solve.nl_solver(
     GSStaticSolver=jGS,
     full_timestep=5e-4,
     plasma_resistivity=1e-6,
-    max_mode_frequency=10**5.0,
+    max_mode_frequency=10**10.0,
 )
 init_currs, init_psi, _ = Jstepping.init_state
 Jacs, hatIy = Jstepping.build_linearization(init_psi, init_currs,jProfilePars[1])

@@ -68,9 +68,10 @@ with open('simple_limited_currents_PaxisIp.pk', 'rb') as f:
     
 # assign currents to the eq object
 for key in currents_dict.keys():
-    eq.tokamak[key].current = currents_dict[key]
+    eq.tokamak.set_coil_current(coil_label=key, current_value=currents_dict[key])
     
 eq.tokamak.getCurrents()
+
 eq1=deepcopy(eq)
 
 #call the solver

@@ -85,14 +85,14 @@ class JLao85(eqx.Module):
         if beta_logic:
             par_beta = jnp.concatenate((par_beta,jnp.array([-jnp.sum(par_beta)])))
 
-        self.init_params = (jnp.array(Ip), par_alpha, par_beta)
+        self.init_params = (jnp.array(Ip), (par_alpha, par_beta))
         self.Ip_logic = Ip_logic
 
     @jax.jit
     def jtor(self, solver, profilePars, psi, psia, psib, plasmadomain):
 
         # Extract profile information
-        (Ip, alpha, beta) = profilePars
+        Ip, (alpha, beta) = profilePars
         Raxis=1.0
         alpha_exp = jnp.arange(0,len(alpha))
         beta_exp = jnp.arange(0,len(beta))

@@ -32,12 +32,18 @@ class Limiter_handler(eqx.Module):
     mask_inside_limiter: jax.Array
     limiter_mask_out: jax.Array
     fine_point: jax.Array
+    eqR: jax.Array
+    eqZ: jax.Array
     # fine_point_per_cell: dict
     # fine_point_per_cell_R: dict
     # fine_point_per_cell_Z: dict
     dRdZ: float
     plasma_pts: jax.Array
     idxs_mask: jax.Array
+    Rrange: tuple
+    Zrange: tuple
+    mask_inside_limiter_red: jax.Array
+    
 
     def __init__(self, eq, limiter):
         """Object to handle additional calculations due to the limiter.
@@ -54,12 +60,12 @@ class Limiter_handler(eqx.Module):
         """
 
         # self.limiter = limiter
-        # self.eqR = eq.R
-        # self.eqZ = eq.Z
+        self.eqR = jnp.asarray(eq.R)
+        self.eqZ = jnp.asarray(eq.Z)
 
         dR = eq.R[1, 0] - eq.R[0, 0]
         dZ = eq.Z[0, 1] - eq.Z[0, 0]
-        self.dRdZ = dR * dZ
+        self.dRdZ = jnp.asarray(dR * dZ)
         # self.nx, self.ny = np.shape(eq.R)
         # self.nxny = self.nx * self.ny
         # self.map2d = np.zeros_like(eq.R)
@@ -68,6 +74,7 @@ class Limiter_handler(eqx.Module):
         self.limiter_points(eq.R, eq.Z, limiter)
         self.plasma_pts = self.extract_plasma_pts(eq.R, eq.Z, self.mask_inside_limiter)
         self.idxs_mask = self.extract_index_mask(self.mask_inside_limiter)
+        self.build_reduced_rect_domain()
 
     def extract_index_mask(self, mask):
         """Extracts the indices of the R and Z coordinates of the grid points in the reduced plasma domain
@@ -107,28 +114,28 @@ class Limiter_handler(eqx.Module):
 
         return plasma_pts
 
-    # def reduce_rect_domain(self, map):
-    #     """Reduce map from the whole domain to the smallest rectangular domain around limiter mask
+    def reduce_rect_domain(self, map):
+        """Reduce map from the whole domain to the smallest rectangular domain around limiter mask
 
-    #     Parameters
-    #     ----------
-    #     map : np.ndarray
-    #         Same dimensions as eq.R
-    #     """
+        Parameters
+        ----------
+        map : np.ndarray
+            Same dimensions as eq.R
+        """
 
-    #     return map[self.Rrange[0] : self.Rrange[1], self.Zrange[0] : self.Zrange[1]]
+        return map[self.Rrange[0] : self.Rrange[1], self.Zrange[0] : self.Zrange[1]]
 
-    # def build_reduced_rect_domain(
-    #     self,
-    # ):
-    #     """Build smallest rectangular domain around limiter mask"""
+    def build_reduced_rect_domain(
+        self,
+    ):
+        """Build smallest rectangular domain around limiter mask"""
 
-    #     self.Rrange = (min(self.idxs_mask[0]), max(self.idxs_mask[0]) + 1)
-    #     self.Zrange = (min(self.idxs_mask[1]), max(self.idxs_mask[1]) + 1)
+        self.Rrange = (min(self.idxs_mask[0]), max(self.idxs_mask[0]) + 1)
+        self.Zrange = (min(self.idxs_mask[1]), max(self.idxs_mask[1]) + 1)
 
-    #     # self.eqR_red = self.reduce_rect_domain(self.eqR)
-    #     # self.eqZ_red = self.reduce_rect_domain(self.eqZ)
-    #     self.mask_inside_limiter_red = self.reduce_rect_domain(self.mask_inside_limiter)
+        # self.eqR_red = self.reduce_rect_domain(self.eqR)
+        # self.eqZ_red = self.reduce_rect_domain(self.eqZ)
+        self.mask_inside_limiter_red = self.reduce_rect_domain(self.mask_inside_limiter)
 
     def build_mask_inside_limiter(
         self, eqR, eqZ, limiter,

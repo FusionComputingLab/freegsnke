@@ -10,17 +10,43 @@ from timeit import default_timer as timer
 from functools import partial
 import warnings
 from jax.experimental import sparse as jexsp
+from . import full_mask
 
 # Physical constants
 mu0 = 4e-7 * jnp.pi
+
+class AbstractLinearSolver(eqx.Module):
+    A: jax.Array
+
+    def __init__(self, A):
+        self.A = A
+
+
+class SparseLinearSolver(AbstractLinearSolver):
+
+    def __init__(self, A):
+        super().__init__(A)
+        
+    def __call__(self, rhs):
+        return jexsp.linalg.spsolve(self.A.data,
+                                    self.A.indices,
+                                    self.A.indptr,
+                                    rhs)
+
+class DenseLinearSolver(AbstractLinearSolver):
+
+    def __init__(self, A):
+        super().__init__(A)
+
+    def __call__(self, rhs):
+        return jnp.dot(self.A, rhs)
 
 class NKGSsolver(eqx.Module):
 
     """Solver for the non-linear forward Grad Shafranov (GS) 
     static problem. Here, the GS problem is written as a root
     problem in the plasma flux psi. This root problem is 
-    passed to and solved by the NewtonKrylov solver itself,
-    class nk_solver.
+    solved by a Newton method or a Newton-Krylov method.
 
     The solution domain is set at instantiation time, through the 
     input freeGS equilibrium object.
@@ -30,14 +56,14 @@ class NKGSsolver(eqx.Module):
     R: jax.Array
     Z: jax.Array
     dRdZ: float
-    pgreen: jax.Array
+    coil_green: jax.Array
     bndry_indices: jax.Array
-    greenfunc: jax.Array
-    Ainv: jax.Array
+    bndry_green: jax.Array
     profile: eqx.Module
     limiter: eqx.Module
+    linear_GS_solver: eqx.Module
      
-    def __init__(self, eq, profile, limiter_func):
+    def __init__(self, eq, profile, limiter_func, use_sparse_solver=False, precompute_boundary_greens=True):
 
         """Instantiates the solver object.
         Based on the domain grid of the input equilibrium object, it prepares
@@ -53,10 +79,19 @@ class NKGSsolver(eqx.Module):
              use the grid domain set at instantiation time. Re-instantiation 
              is necessary in order to change the propertes of either grid or
              domain.
-
+        profile: a jaxify-ed profile object as defined in jaxify.jtor that
+                defines the toroidal current profile parametrization
+        limiter_func: a jaxify-ed limiter object as defined in 
+                     jaxify.limiter_func that defines the limtier domain
+        use_sparse_solver: Boolean to define whether a sparse linear solver
+                          is used. If False, dense matrix inverse is 
+                          calculated, stored, and used in every iteration.
+        precompute_boundary_greens: Boolean to define whether the Green's
+                        functions for the boundary condition is
+                        calculated and stored or computed on-the-fly.
+                        If True, self.greenfunc is stored and used.        
         """
      
-   
         #eq is an Equilibrium instance, it has to have the same domain and grid as 
         #the ones the solver will be called on
         
@@ -74,30 +109,20 @@ class NKGSsolver(eqx.Module):
         dR = R[1, 0] - R[0, 0]
         dZ = Z[0, 1] - Z[0, 0]
         self.dRdZ = dR*dZ
-
-        greenlist={}
-        currentlist={}
-        ii=0
-        for item in eq._pgreen:
-            greenitem=0.0
-            if (type(eq._pgreen[item]) is dict):
-                jj=0
-                for obj in eq._pgreen[item]:
-                    greenitem=greenitem+eq._pgreen[item][obj]*eq.tokamak.coils[ii][1].coils[jj][2]
-                    jj=jj+1
-            else:
-                greenitem=eq._pgreen[item]
-            greenlist[item]=jnp.asarray(greenitem)
-            currentlist[item]=jnp.asarray(eq.tokamak.getCurrents()[item])
-            ii=ii+1
         
-        self.pgreen=jnp.array([greenlist[key].reshape(-1) for key in greenlist.keys()])
+        ncoils = eq._vgreen.shape[0]
+        self.coil_green=jnp.array(eq._vgreen.reshape((ncoils,nx*ny)))
 
         #linear solver for del*Psi=RHS
         generator=freegs4e.gradshafranov.GSsparse4thOrder(eq.R[0,0],eq.R[-1,0],eq.Z[0,0],eq.Z[0,-1])
-         
-        self.Ainv = jnp.linalg.inv(jexsp.BCSR.from_scipy_sparse(generator(nx,ny)).todense())
-
+        
+        if (use_sparse_solver):
+            A = jexsp.BCSR.from_scipy_sparse(generator(nx,ny))
+            self.linear_GS_solver = SparseLinearSolver(A)
+        else:
+            A = jnp.linalg.inv(jexsp.BCSR.from_scipy_sparse(generator(nx,ny)).todense())
+            self.linear_GS_solver = DenseLinearSolver(A)
+        
         # List of indices on the boundary
         bndry_indices = np.concatenate(
             [
@@ -108,19 +133,29 @@ class NKGSsolver(eqx.Module):
             ]
         )
         self.bndry_indices = jnp.asarray(bndry_indices)
-        
-        # matrices of responses of boundary locations to each grid positions
-        greenfunc = Greens(R[jnp.newaxis,:,:], 
-                           Z[jnp.newaxis,:,:], 
-                           R_1D[self.bndry_indices[:,0]][:,jnp.newaxis,jnp.newaxis], 
-                           Z_1D[self.bndry_indices[:,1]][:,jnp.newaxis,jnp.newaxis])
-        # Prevent infinity/nan by removing Greens(x,y;x,y) 
-        zeros = jnp.ones_like(greenfunc)
-        zeros=zeros.at[jnp.arange(len(self.bndry_indices)), self.bndry_indices[:,0], self.bndry_indices[:,1]].set(0.0)
-        self.greenfunc = greenfunc*zeros*self.dRdZ
 
+        if (precompute_boundary_greens):
+            # matrices of responses of boundary locations to each grid positions
+            greenfunc = Greens(R[jnp.newaxis,:,:], 
+                            Z[jnp.newaxis,:,:], 
+                            R_1D[self.bndry_indices[:,0]][:,jnp.newaxis,jnp.newaxis], 
+                            Z_1D[self.bndry_indices[:,1]][:,jnp.newaxis,jnp.newaxis])
+            # Prevent infinity/nan by removing Greens(x,y;x,y) 
+            zeros = jnp.ones_like(greenfunc)
+            zeros=zeros.at[jnp.arange(len(self.bndry_indices)), self.bndry_indices[:,0], self.bndry_indices[:,1]].set(0.0)
+            self.bndry_green = greenfunc*zeros*self.dRdZ
+        else:
+            self.bndry_green = None
+        
         self.profile = profile
         self.limiter = limiter_func
+
+        # Test run
+        init_params=profile.init_params
+        ppsi=eq.plasma_psi.reshape(-1)
+        tpsi=eq.tokamak.getPsitokamak(vgreen=eq._vgreen).reshape(-1)
+        self.F_function(ppsi,tpsi,init_params)
+        self.F_function2(ppsi,tpsi,init_params)
         # zeromach = jnp.asarray(jnp.pi)
 		# while (1.0+zeromach/2.0 > 1.0):
 		# 	zeromach = zeromach/2.0
@@ -131,6 +166,15 @@ class NKGSsolver(eqx.Module):
     def gs_oper(self, psi):
         """
         Apply the full elliptic operator to 2D field L*psi_plasma
+
+        Arguments:
+        ----------
+        psi: jax.Array of size (nx,ny)
+
+        Returns:
+        --------
+        b: jax.Array of size (nx,ny)
+           d2(psi)dR2 + d2(psi)/dZ2 + 1.0/R*d(psi)/dR
         """
 
         nx,ny = psi.shape
@@ -159,9 +203,32 @@ class NKGSsolver(eqx.Module):
         b=b.at[2:-2,2:-2].set(d2R+d2Z-iRdR)
 
         return b
-    
+
     @jax.jit
     def critpoints(self, psi):
+        """
+        Calculate the critical (O-,X-) points 
+
+        Arguments:
+        ----------
+        psi: jax.Array of size (nx,ny)
+             Total Psi (plasma + metal)
+        Returns:
+        --------
+        oo: jax.Array of size (critsize,3)
+            O-Points in an array with static size
+            Each row has (R_o, Z_o, Psi_o)
+        xx: jax.Array of size (critsize,3)
+            O-Points in an array with static size
+            Each row has (R_x, Z_x, Psi_x)
+
+        critsize is needed to ensure that the output
+        of the function is always the same size so that
+        JAX can trace the function. This means that not 
+        all the values in the array are physical, and
+        we only use the top few as needed.
+        """
+
         dR = self.R[1, 0] - self.R[0, 0]
         dZ = self.Z[0, 1] - self.Z[0, 0]
         r1d = self.R[:,0]
@@ -191,10 +258,10 @@ class NKGSsolver(eqx.Module):
             (A[1:-1,1:-1]<A[:-2,2:]) &
             (A[1:-1,1:-1]<A[:-2,:-2]),1,0))
 
-        ir, iz = jnp.nonzero(A2,size=30)
+        ir, iz = jnp.nonzero(A2,size=min(nx,ny)//2)
 
         @jax.jit
-        def _calc_point(i,j,psi,psiR,psiZ,dR,dZ):
+        def _calc_point(i,j):
             fR , fZ = psiR[i,j], psiZ[i,j]
             fRR = (psi[i+1,j]-2*psi[i,j]+psi[i-1,j])/dR**2
             fZZ = (psi[i,j+1]-2*psi[i,j]+psi[i,j-1])/dZ**2
@@ -205,9 +272,9 @@ class NKGSsolver(eqx.Module):
 
             return det, delta_R, delta_Z
 
-        _calc_point_vmap=jax.jit(jax.vmap(_calc_point,in_axes=(0,0,None,None,None,None,None)))
+        _calc_point_vmap=jax.vmap(_calc_point,in_axes=(0,0))
 
-        det, deltaR, deltaZ = _calc_point_vmap(ir,iz,psi,psiR,psiZ,dR,dZ)
+        det, deltaR, deltaZ = _calc_point_vmap(ir,iz)
         est_psi = psi[ir,iz]+0.5*(psiR[ir,iz]*deltaR + psiZ[ir,iz]*deltaZ)
         est_R, est_Z = self.R[ir,iz] + deltaR, self.Z[ir,iz] + deltaZ
         optmsk = jnp.where((jnp.abs(deltaR)<1.5*dR) & (jnp.abs(deltaZ)<1.5*dZ) & (det>0.0) & (ir>0),1,-1000)
@@ -224,12 +291,13 @@ class NKGSsolver(eqx.Module):
 
         opoints=opoints[isort,:]
 
-        def _check_xpoint(opt,fpsi,xpt):
-            [r0,z0,psi0]=opt
+        def _check_xpoint(xpt):
+            [r0,z0,psi0]=opoints[0,:]
             [rx,zx,psix]=xpt
-            rl=jnp.linspace(r0,rx,num=50)
-            zl=jnp.linspace(z0,zx,num=50)
-            psil=jnp.sign(psix-psi0)*fpsi(rl,zl)
+            rl=jnp.linspace(r0,rx,21)
+            zl=jnp.linspace(z0,zx,21)
+            fpsil=f_psi(rl,zl)
+            psil=jnp.sign(psix-psi0)*fpsil
             psimax=jnp.amax(psil)
             idmin = jnp.argmin(psil)
             xcheck = (psimax-psil[-1])/(psimax-psil[0])<0.001
@@ -238,8 +306,8 @@ class NKGSsolver(eqx.Module):
             return jnp.logical_and(xcheck,ocheck)
 
         # Check xpoints to ensure they are valid using monotinicity principle
-        _check_xpoint_vmap=(jax.vmap(_check_xpoint,in_axes=(None,None,0)))
-        xocheck = _check_xpoint_vmap(opoints[0,:],f_psi,xpoints)
+        _check_xpoint_vmap=jax.vmap(_check_xpoint)
+        xocheck = _check_xpoint_vmap(xpoints)
         xptfilt = jnp.where(xocheck,1,1000)
         xpoints = xpoints.at[:,2].set(xpoints[:,2]*xptfilt)
 
@@ -254,55 +322,115 @@ class NKGSsolver(eqx.Module):
 
     @jax.jit
     def mask(self, psi, opoint, xpoint):
+        """
+        Calculate the physical plasma domain 
 
-        mask=jnp.zeros(psi.shape)
+        Arguments:
+        ----------
+        psi: jax.Array of size (nx,ny)
+            Total Psi (plasma + metal)
+        oo: jax.Array of size (critsize,3)
+            O-Points in an array with static size
+            Each row has (R_o, Z_o, Psi_o)
 
-        Ro, Zo, psio = opoint[0]
-        Rx, Zx, psix = xpoint[0]
+        xx: jax.Array of size (critsize,3)
+            O-Points in an array with static size
+            Each row has (R_x, Z_x, Psi_x)
 
-        # Normalise psi
-        psin = (psi - psio) / (psix - psio)
+        Returns:
+        --------
+        mask: jax.Array of size (nx,ny)
+            Integer array defining 1 in plasma domain
+            and 0 outside plasma domain.
+        """
 
-        # Condition that 0 < psin < 1
-        s1=jnp.where(psin>=0,1,0)*jnp.where(psin<=1,1,0)
+        # mask=jnp.zeros(psi.shape)
 
-        # Condition that (R-Rx)*(R0-Rx) + (Z-Zx)*(Z0-ZX) > 0
-        m2=(self.R-Rx)*(Ro-Rx) + (self.Z-Zx)*(Zo-Zx)
-        s2=jnp.where(m2>0,1,0)
+        # Ro, Zo, psio = opoint[0]
+        # Rx, Zx, psix = xpoint[0]
 
-        m3=(self.R-xpoint[1,0])*(Ro-xpoint[1,0]) + (self.Z-xpoint[1,1])*(Zo-xpoint[1,1])
-        s3=jnp.where(m3>0,1,0)
+        # # Normalise psi
+        # psin = (psi - psio) / (psix - psio)
 
-        mask=s1*s2*s3
+        # # Condition that 0 < psin < 1
+        # s1=(psin>=0)*(psin<=1)
+
+        # # Condition that (R-Rx)*(R0-Rx) + (Z-Zx)*(Z0-ZX) > 0
+        # m2=(self.R-Rx)*(Ro-Rx) + (self.Z-Zx)*(Zo-Zx)
+        # s2=(m2>0)
+
+        # m3=(self.R-xpoint[1,0])*(Ro-xpoint[1,0]) + (self.Z-xpoint[1,1])*(Zo-xpoint[1,1])
+        # s3=(m3>0)
+
+        # mask=s1*s2*s3
+
+        mask = full_mask.inside_mask(self.R, self.Z,
+                                   psi, opoint, xpoint)
 
         return mask
 
     @jax.jit
-    def jtor(self, profilePars, psi):
+    def jtor(self, profilePars, psi, check_limited=True):
+        """
+        Calculate the toroidal plasma current 
+
+        Arguments:
+        ----------
+        psi: jax.Array of size (nx,ny)
+            Total Psi (plasma + metal)
+        profilePars: Tuple containing (Ip, (plasma_pars)) 
+            defining toroidal current profile
+
+        Returns:
+        --------
+        jtor: jax.Array of size (nx,ny)
+            Toroidal plasma current density
+        """
 
         opts, xpts = self.critpoints(psi)
         diverted_mask = self.mask(psi, opts, xpts)
         psib = xpts[0,2]
-        psi_bound, limiter_mask = self.limiter.core_mask_limiter(self.R, self.Z, psi, psib, diverted_mask, self.limiter.limiter_mask_out)
+
+        if (check_limited):
+            dmask_inside_limiter = diverted_mask*self.limiter.mask_inside_limiter 
+            psi_bound, limiter_mask = self.limiter.core_mask_limiter(
+                                        self.R, self.Z, 
+                                        psi, psib, 
+                                        dmask_inside_limiter, 
+                                        self.limiter.limiter_mask_out)
+            lmask_sum = jnp.sum(limiter_mask * self.limiter.mask_inside_limiter)
+
+            # Quantities to calculate Jtor inside plasma core
+            plasma_domain_mask = jnp.where(lmask_sum==0,
+                                    dmask_inside_limiter,
+                                    limiter_mask)
+            psi_bndry = jnp.where(lmask_sum==0,psib,psi_bound)
+        else:
+            plasma_domain_mask = diverted_mask
+            psi_bndry = psib
+
         psi_axis = opts[0,2]
-        jtor = self.profile.jtor(self, profilePars, psi, psi_axis, psi_bound, limiter_mask)
+        jtor = self.profile.jtor(self, profilePars, psi, 
+                    psi_axis, psi_bndry, plasma_domain_mask)
 
         return jtor
 
     @jax.jit
     def freeboundary(self, profilePars, psi):
-        """Imposes boundary conditions on set of boundary points. 
+        """
+        Calculate the RHS of GS problem and impose boundary
+        conditions. 
 
-        Parameters
+        Arguments
         ----------
-        plasma_psi : np.array of size eq.nx*eq.ny
-            magnetic flux due to the plasma
-        tokamak_psi : np.array of size eq.nx*eq.ny
-            magnetic flux due to the tokamak alone, including all metal currents,
-            in both active coils and passive structures
-        profiles : freeGS profile object
-            profile object describing target plasma properties, 
-            used to calculate current density jtor
+        psi : jax.Array of size (nx,ny)
+            Total psi (metal + plasma)
+        profilePars: Tuple containing (Ip, (plasma_pars)) 
+            defining toroidal current profile
+
+        Returns
+        -------
+        rhs: jax.Array of size (nx,ny)
         """
       
         #jtor and RHS given tokamak_psi above and the input plasma_psi
@@ -310,15 +438,37 @@ class NKGSsolver(eqx.Module):
         ppsi = psi.reshape(nx,ny)
         jtor = self.jtor(profilePars, ppsi)    
         rhs = -mu0*self.R*jtor
+        zeroprec = self.R[0,0]-self.R[0,0]
+
+        def _psibound(x,y):
+            greenfunc = Greens(self.R, self.Z, self.R[x, y], self.Z[x, y])
+            # Prevent infinity/nan by removing (x,y) point
+            greenfunc = greenfunc.at[x, y].set(0.0)
+            # Integrate over the domain
+            psival = jnp.sum(jnp.sum(greenfunc * jtor))
+
+            return psival
+
+        _psibound_vmap=jax.vmap(_psibound,in_axes=(0,0))
         
         #calculates and assignes boundary conditions
         psi_boundary = jnp.zeros_like(self.R)
-        psi_bnd = jnp.sum(self.greenfunc*jtor[jnp.newaxis,:,:], axis=(-1,-2))
-        psi_boundary=psi_boundary.at[:, 0].set(psi_bnd[:nx])
-        psi_boundary=psi_boundary.at[:, -1].set(psi_bnd[nx:2*nx])
-        psi_boundary=psi_boundary.at[0, 1:ny-1].set(psi_bnd[2*nx:2*nx+ny-2])
-        psi_boundary=psi_boundary.at[-1, 1:ny-1].set(psi_bnd[2*nx+ny-2:])
+        if self.bndry_green is None:
+            # calculate greenfunctions on-the-fly using vmapped function
+            xb, yb = self.bndry_indices[:,0], self.bndry_indices[:,1]
+            psi_bnd = _psibound_vmap(xb, yb)
+            psi_boundary = psi_boundary.at[xb,yb].set(psi_bnd*self.dRdZ)
+        else:
+            # weighted sum over the last two axes.
+            # "contract" axis 1 of greenfunc with axis 0 of jtor
+            # contract axis 2 of greenfunc with axis 1 of jtor
+            psi_bnd = jnp.tensordot(self.bndry_green, jtor, axes=([1, 2], [0, 1]))
 
+            psi_boundary=psi_boundary.at[:, 0].set(psi_bnd[:nx])
+            psi_boundary=psi_boundary.at[:, -1].set(psi_bnd[nx:2*nx])
+            psi_boundary=psi_boundary.at[0, 1:ny-1].set(psi_bnd[2*nx:2*nx+ny-2])
+            psi_boundary=psi_boundary.at[-1, 1:ny-1].set(psi_bnd[2*nx+ny-2:])
+        
         rhs=rhs.at[0, 1:ny-1].set(psi_boundary[0, 1:ny-1])
         rhs=rhs.at[:, 0].set(psi_boundary[:, 0])
         rhs=rhs.at[-1, 1:ny-1].set(psi_boundary[-1, 1:ny-1])
@@ -328,6 +478,28 @@ class NKGSsolver(eqx.Module):
 
     @jax.jit
     def F_function2(self, plasma_psi, tokamak_psi, profilePars):
+        """
+        Nonlinear Grad Shafranov equation written as a root problem
+        F(plasma_psi) \equiv \delta* (plasma_psi) - J(plasma_psi + tokamak_psi)
+
+        The plasma_psi that solves the Grad Shafranov problem satisfies
+        F(plasma_psi) = 0
+
+        Arguments
+        ----------
+        plasma_psi : 1-D jax.Array of size (nx*ny)
+            Magnetic flux contribution from plasma
+        tokamak_psi : 1-D jax.Array of size (nx*ny)
+            Magnetic flux contribution from metal objects
+            (coils + passive structures)
+        profilePars: Tuple containing (Ip, (plasma_pars)) 
+            defining toroidal current profile
+
+        Returns
+        -------
+        resid: 1-D jax.Array of size (nx*ny)
+            Residual of GS problem 
+        """
 
         nx,ny = self.R.shape
         psi = plasma_psi + tokamak_psi
@@ -346,9 +518,10 @@ class NKGSsolver(eqx.Module):
     @jax.jit
     def F_function(self, plasma_psi, tokamak_psi, profilePars): 
         """Nonlinear Grad Shafranov equation written as a root problem
-        F(plasma_psi) \equiv [\delta* - J](plasma_psi)
+        F(plasma_psi) \equiv plasma_psi - \delta*^{-1}( J(plasma_psi + tokamak_psi))
+
         The plasma_psi that solves the Grad Shafranov problem satisfies
-        F(plasma_psi) = [\delta* - J](plasma_psi) = 0
+        F(plasma_psi) = 0
 
         
         Parameters
@@ -369,7 +542,7 @@ class NKGSsolver(eqx.Module):
         """ 
         psi = plasma_psi + tokamak_psi
         rhs = self.freeboundary(profilePars, psi)
-        residual = plasma_psi - jnp.dot(self.Ainv,rhs.reshape(-1))
+        residual = plasma_psi - self.linear_GS_solver(rhs.reshape(-1))
 
         return residual
 
@@ -418,68 +591,63 @@ class NKGSsolver(eqx.Module):
         target_relative_tolerance,
         use_newton=False,
         lag_Jacobian=1, 
-        max_solving_iterations=50,
-        Picard_handover=0.15,
+        max_solving_iterations=100,
+        Picard_handover=0.11,
         step_size=2.5,
         scaling_with_n=-1.0,
         target_relative_unexplained_residual=0.2,  
-        max_n_directions=8,
+        max_n_directions=16,
         clip=10,
         verbose=False,
         max_rel_update_size=0.2,
     ):
         
         """The method that actually solves the GS problem.
-        The problem is specified by the 2 freeGS objects eq and profiles.
-        The first specifies the metal currents (throught eq.tokamak)
-        and the second specifies the desired plasma properties 
-        (i.e. plasma current and profile functions).
-        
-        The plasma_psi which solves the given GS problem is assigned to 
-        the input eq, and can be found at eq.plasma_psi.
+        The problem is specified by the profile parameters and currents.       
 
-        Parameters
+        Arguments:
         ----------
-        profiles : freeGS profile object
-            Specifies the target properties of the plasma.
-            These are used to calculate Jtor(psi)
+        init_psi : jax.Array of size (nx,ny)
+            Initial guess for the nonlinear solver
+        profilePars: Tuple of Profile Parameters
+        currentvec: jax.Array of 1-D currents vector 
         target_relative_tolerance : float
-            NK iterations are interrupted when this criterion is 
+            NK/NR iterations are interrupted when this criterion is 
             satisfied. Relative convergence
+        use_newton: boolean 
+            Choose whether Newton-Krylov or Newton-Raphson method is used
+        lag_Jacobian: int
+            How often to recalculate the Jacobian in the NR method
+            1 means every iteration, 2 means every 2 iterations, etc
         max_solving_iterations : int
             NK iterations are interrupted when this limit is surpassed
         Picard_handover : float
             Value of relative tolerance above which a Picard iteration
             is performed instead of a full NK call
         step_size : float
-            l2 norm of proposed step
+            l2 norm of proposed step, in units of the size of the residual R0
         scaling_with_n : float
-            allows to further scale dx candidate steps by factor
-            (1 + self.n_it)**scaling_with_n
-        target_relative_explained_residual : float between 0 and 1
-            terminates iteration when exploration can explain this 
-            fraction of the initial residual R0
+            allows to further scale the proposed steps as a function of the
+            number of previous steps already attempted
+            (1 + n_it)**scaling_with_n
+        target_relative_unexplained_residual : float between 0 and 1
+            terminates internal iterations when the considered directions
+            can (linearly) explain such a fraction of the initial residual R0
         max_n_directions : int
-            terminates iteration even though condition on 
+            terminates iteration even though condition on
             explained residual is not met
-        max_Arnoldi_iterations : int
-            terminates iteration after attempting to explore
-            this number of directions
-        max_collinearity : float between 0 and 1
-            rejects a candidate direction if resulting residual 
-            is collinear to any of those stored previously
+        max_rel_update_size : float
+            maximum relative update, in norm, to plasma_psi. If larger than this,
+            the norm of the update is reduced
         clip : float
-            maximum step size for each explored direction, in units 
-            of exploratory step dx_i
-        threshold : float 
-            catches cases of untreated (partial) collinearity 
-        clip_hard : float
-            maximum step size for cases of untreated (partial) collinearity
-        
+            maximum size of the update due to each explored direction, in units
+            of exploratory step used to calculate the finite difference derivative
+        verbose : bool
+            flag to allow progress printouts
         """
         
         nx,ny=init_psi.shape
-        tokamak_psi = jnp.dot(currentvec,self.pgreen)
+        tokamak_psi = jnp.dot(currentvec,self.coil_green)
         trial_plasma_psi = jnp.asarray(init_psi).reshape(-1) - tokamak_psi
 
         # update solution
@@ -491,7 +659,7 @@ class NKGSsolver(eqx.Module):
                             lag_Jacobian,
                             verbose,
                             )
-            plasma_psi, _ = nsolve(self,
+            plasma_psi, _ = _nsolve(self,
                             solver_params,
                             trial_plasma_psi,
                             tokamak_psi,
@@ -510,7 +678,7 @@ class NKGSsolver(eqx.Module):
                             verbose,
                             max_rel_update_size,
                             )
-            plasma_psi, _ = nksolve(self,
+            plasma_psi, _ = _nksolve(self,
                             solver_params,
                             trial_plasma_psi,
                             tokamak_psi,
@@ -521,7 +689,7 @@ class NKGSsolver(eqx.Module):
         return (plasma_psi+tokamak_psi).reshape(nx,ny)
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,1))
-def nksolve(solver,
+def _nksolve(solver,
             solver_params,
             trial_plasma_psi,
             tokamak_psi, 
@@ -552,7 +720,7 @@ def nksolve(solver,
     picard_flag = 0
     nx,ny = solver.R.shape
 
-    log.append(f"Initial relative error = {rel_change:.2e}")
+    log.append("Initial relative error ="+str(rel_change))
     if verbose:
         for x in log:
             print(x)
@@ -577,14 +745,17 @@ def nksolve(solver,
             log.append("-----")
             log.append("Picard iteration: " + str(iter))
             # using Picard instead of NK
-            # make picard update to the flux up-down symmetric
-            # this combats the instability of picard iterations
-            res0_2d = res0.reshape(nx,ny)
-            update_sym = -0.5 * (res0_2d + res0_2d[:, ::-1]).reshape(-1)
-            update_nonsym = -1.0 * res0
-            alpha = jnp.array((picard_flag < 3)).astype('float32')
-            update = alpha*update_sym + (1-alpha)*update_nonsym
-            picard_flag  = picard_flag + 1
+            if picard_flag < min(max_solving_iterations - 1, 3):
+                    # make picard update to the flux up-down symmetric
+                    # this combats the instability of picard iterations
+                    res0_2d = res0.reshape(nx, ny)
+                    res0 = 0.5 * (res0_2d + res0_2d[:, ::-1]).reshape(-1)
+                    picard_flag += 1
+            else:
+                    # update = -1.0 * res0
+                    picard_flag = 1
+            update = -1.0 * res0
+            Abasis = (trial_plasma_psi, None, None)
         else:
             log.append("-----")
             log.append("Newton-Krylov iteration: " + str(iter))
@@ -605,15 +776,33 @@ def nksolve(solver,
         if del_update / del_psi > max_rel_update_size:
             # Reduce the size of the update as found too large
             update *= jnp.abs(max_rel_update_size * del_psi / del_update)
+            log.append("Update too large, resized.")
         
+        update0 = update
+        check_resid = True
+        while (check_resid):
+            new_trial_plasma_psi = trial_plasma_psi + update
+            new_res0 = solver.F_function(new_trial_plasma_psi, tokamak_psi, profilePars)
+            new_norm_rel_change = solver.relative_norm_residual(
+                        new_res0, new_trial_plasma_psi
+                    )
+            nan_resid = jnp.isnan(new_norm_rel_change)
+            norm_increase = (new_norm_rel_change > 1.2 * history_norm_rel_change[-1])
+            check_resid = jnp.logical_or(nan_resid,norm_increase)
+            if (check_resid):
+                log.append(
+                        "Update resizing triggered due to residual increase or NaN..."
+                    )
+                update = update*0.75
+
         trial_plasma_psi = trial_plasma_psi + update
         res0 = solver.F_function(trial_plasma_psi, tokamak_psi, profilePars)
-        starting_direction = res0
         norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)
         rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
+        starting_direction = res0
         relative_change = 1.0 * rel_change
         history_norm_rel_change.append(norm_rel_change)
-        log.append(f"...relative error =  {rel_change:.2e}")
+        log.append("...relative error ="+str(rel_change))
         log.append("-----")
         if verbose:
             for x in log:
@@ -624,8 +813,8 @@ def nksolve(solver,
 
     return (trial_plasma_psi, Abasis)
 
-@nksolve.defjvp
-def nksolve_jvp(solver, solver_params, primals, tangents):
+@_nksolve.defjvp
+def _nksolve_jvp(solver, solver_params, primals, tangents):
 
     trial_plasma_psi, tokamak_psi, profilePars, = primals
     dppsi, dtpsi, dprofile, = tangents
@@ -642,7 +831,7 @@ def nksolve_jvp(solver, solver_params, primals, tangents):
     verbose,
     max_rel_update_size) = solver_params 
 
-    opsi, Abasis = nksolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
+    opsi, Abasis = _nksolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
     psi0, Gloc, Qloc = Abasis
 
     def Ffunc(x):
@@ -651,22 +840,24 @@ def nksolve_jvp(solver, solver_params, primals, tangents):
     def Floc(t, p):
         return solver.F_function(psi0, t ,p)
 
-    def dFfunc(dx):
-        r, dr = jax.jvp(Ffunc, (psi0,), (dx,))
-        return dr
+    # def dFfunc(dx):
+    #     r, dr = jax.jvp(Ffunc, (psi0,), (dx,))
+    #     return dr
+    _, dFfunc = jax.linearize(Ffunc, psi0)
+    _, dFloc = jax.linearize(Floc,tokamak_psi,profilePars)
 
     def solve_with_gmres(A,b):
-        return jax.scipy.sparse.linalg.gmres(A,b,x0=b,restart=10,solve_method='incremental',atol=1e-6)[0]
-
-    res0, jvp_res0 = jax.jvp(Floc,(tokamak_psi, profilePars), (dtpsi, dprofile,))
+        return jax.scipy.sparse.linalg.gmres(A,b,x0=b,restart=10,solve_method='incremental',atol=1e-9)[0]
+    
+    jvp_res0 = dFloc(dtpsi, dprofile,)
     tangent_out = jax.lax.custom_linear_solve(dFfunc, -jvp_res0, solve=solve_with_gmres, transpose_solve=solve_with_gmres)
     
     primal_out = (opsi, Abasis)
 
-    return (primal_out, (tangent_out,(jnp.zeros_like(psi0), jnp.zeros_like(Gloc), jnp.zeros_like(Qloc))) )
+    return (primal_out, (tangent_out,(jnp.zeros_like(opsi), jnp.zeros_like(Gloc), jnp.zeros_like(Qloc))) )
 
 @partial(jax.custom_jvp,nondiff_argnums=(0,1))
-def nsolve(solver,
+def _nsolve(solver,
             solver_params,
             trial_plasma_psi,
             tokamak_psi, 
@@ -717,6 +908,7 @@ def nsolve(solver,
         log.append("Newton iteration: " + str(iter))
         psi0 = trial_plasma_psi
         if(jnp.mod(iter,lag_Jacobian)==0):
+            log.append("...Assembling Jacobian...")
             Jmat = jax.jacfwd(solver.F_function2,argnums=0)(trial_plasma_psi, tokamak_psi, profilePars)
         update = jnp.linalg.solve(Jmat,res0)
         err=jnp.linalg.norm(update)
@@ -740,13 +932,13 @@ def nsolve(solver,
 
     return (trial_plasma_psi, (psi0, Jmat))
 
-@nsolve.defjvp
-def nsolve_jvp(solver, solver_params, primals, tangents):
+@_nsolve.defjvp
+def _nsolve_jvp(solver, solver_params, primals, tangents):
 
     trial_plasma_psi, tokamak_psi, profilePars, = primals
     dppsi, dtpsi, dprofile, = tangents
 
-    opsi, basis = nsolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
+    opsi, basis = _nsolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
     psi0, Jmat = basis
 
     def Ffunc(x):
@@ -761,27 +953,6 @@ def nsolve_jvp(solver, solver_params, primals, tangents):
 
     return (primal_out, (tangent_out, (jnp.zeros_like(psi0), jnp.zeros_like(Jmat))))
 
-# def nksolve_fwd(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars):
-
-#     psi_guess, basis = nksolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
-
-#     return (psi_guess, basis), (psi_guess,tokamak_psi, profilePars, basis)
-
-# def nksolve_bwd(solver, solver_params, res, v):
-    
-#     psi_guess, tokamak_psi, profilePars, basis = res
-#     nx,ny = solver.R.shape
-#     psi0, Gloc, Qloc = basis
-
-    
-#     _, vjp_params = jax.vjp(lambda c,p : solver.F_function(psi_guess, c, p), tokamak_psi, profilePars)
-
-#     res1 = vjp_params(u)
-    
-#     return jnp.zeros_like(psi_guess), res1[0], res1[1]
-
-# nksolve.defvjp(nksolve_fwd, nksolve_bwd)
-
 @jax.jit
 def Greens(Rc, Zc, R, Z):
     """
@@ -794,7 +965,7 @@ def Greens(Rc, Zc, R, Z):
     k2 = 4.0 * R * Rc / ((R + Rc) ** 2 + (Z - Zc) ** 2)
 
     # Clip to between 0 and 1 to avoid nans e.g. when coil is on grid point
-    k2 = jnp.clip(k2, 2e-7, 1.0 - 2e-7)
+    k2 = jnp.clip(k2, 1e-10, 1.0 - 1e-10)
     k = jnp.sqrt(k2)
 
     # Note definition of ellipk, ellipe in scipy is K(k^2), E(k^2)
@@ -805,7 +976,14 @@ def Greens(Rc, Zc, R, Z):
         / k
     )
 
-@jax.jit
+# Elliptical functions
+# Polynomial expressions taken from
+# Methods and Programs for Mathematical Functions
+# by Stephen L. Moshier, E. Horwood, 1989
+# https://www.moshier.net/methprog.pdf
+# pages 387 and 392
+
+@jax.custom_jvp
 def ellipk(m):
     A=jnp.array([1.37982864606273237150E-4,
                 2.28025724005875567385E-3,
@@ -833,7 +1011,14 @@ def ellipk(m):
                 ])
     return jnp.polyval(A,1-m) - jnp.log(1-m)*jnp.polyval(B,1-m)
 
-@jax.jit
+@ellipk.defjvp
+def _ellipk_jvp(primals, tangents):
+    m, = primals
+    m_dot, = tangents
+    dKdk = m_dot*((ellipe(m)/((2*m)*(1-m))) - (ellipk(m)/(2*m)))
+    return ellipk(m), dKdk
+
+@jax.custom_jvp
 def ellipe(m):
     A=jnp.array([1.53552577301013293365E-4,
                 2.50888492163602060990E-3,
@@ -861,20 +1046,7 @@ def ellipe(m):
 
     return jnp.polyval(A,1-m) - jnp.log(1-m)*((1-m)*jnp.polyval(B,1-m))
 
-ellipk = jax.custom_jvp(ellipk)
-
-@ellipk.defjvp
-@jax.jit
-def _ellipk_jvp(primals, tangents):
-    m, = primals
-    m_dot, = tangents
-    dKdk = m_dot*((ellipe(m)/((2*m)*(1-m))) - (ellipk(m)/(2*m)))
-    return ellipk(m), dKdk
-
-ellipe = jax.custom_jvp(ellipe)
-
 @ellipe.defjvp
-@jax.jit
 def _ellipe_jvp(primals, tangents):
     m, = primals
     m_dot, = tangents

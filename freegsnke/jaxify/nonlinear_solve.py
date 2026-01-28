@@ -37,8 +37,9 @@ from . import nk_solver
 from .circuit_eq_metal import metal_currents
 from .GSstaticsolver import NKGSsolver
 # from .linear_solve import linear_solver
-from .Myy_builder import Myy_handler
+from .test_Myy import Myy_handler
 # from .simplified_solve import simplified_solver_J1
+from timeit import default_timer as timer
 
 
 class nl_solver(eqx.Module):
@@ -246,12 +247,20 @@ class nl_solver(eqx.Module):
 
         print("Instantiating nonlinear solver objects...")
 
+        plasma_pts = jnp.concatenate(
+            (
+                eq.R.reshape(-1)[:,jnp.newaxis],
+                eq.Z.reshape(-1)[:, jnp.newaxis],
+            ),
+            axis=-1,
+        )
+
         # handles the metal circuit eq, mode properties, and performs the vessel mode decomposition
         self.evol_metal_curr = metal_currents(
             eq=eq,
             flag_vessel_eig=1,
             flag_plasma=1,
-            plasma_pts=self.limiter_handler.plasma_pts,
+            plasma_pts=plasma_pts,
             max_mode_frequency=self.max_mode_frequency,
             max_internal_timestep=self.max_internal_timestep,
             full_timestep=self.dt_step,
@@ -411,9 +420,7 @@ class nl_solver(eqx.Module):
         plasma_resistance_matrix = (
             self.eqR * (2 * jnp.pi / self.dRdZ) * self.plasma_resistivity
         )
-        self.plasma_resistance_1d = plasma_resistance_matrix[
-            self.limiter_handler.mask_inside_limiter
-        ]
+        self.plasma_resistance_1d = plasma_resistance_matrix.reshape(-1)
 
     def build_current_vec(self, eq, profiles):
         """
@@ -661,6 +668,41 @@ class nl_solver(eqx.Module):
     #     hatIy1 = self.limiter_handler.hat_Iy_from_jtor(self.profiles2.jtor)
     #     return hatIy1
 
+    @jax.jit
+    def F_function_curr(self, trial_currents, trial_psi, old_state, active_voltage_vec, profilePars):
+        
+        Id = trial_currents[:-1]
+        Ip = trial_currents[-1] * self.plasma_norm_factor
+        currents_old, _, Iy_old = old_state
+        Id_old = currents_old[:-1]
+        timestep = self.dt_step
+        profileParsIp = (Ip, profilePars)
+
+        # Calculate hatIy from psi
+        jtor = self.NK.jtor(profileParsIp, trial_psi)
+        Iy = self.limiter_handler.Iy_from_jtor(jtor)
+        hatIy = self.limiter_handler.normalize_sum(Iy)
+
+        Rp = jnp.sum(self.plasma_resistance_1d * hatIy * hatIy)
+
+        Pm1Rm1 = self.evol_metal_curr.Pm1 @ jnp.diag(self.evol_metal_curr.Rm1)
+
+        # Residual for circuit equations
+        resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old) 
+        resid1 += jnp.matmul(Pm1Rm1,self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old)
+        resid1 += timestep * Id
+        resid1 -= timestep * (Pm1Rm1 @ active_voltage_vec)
+
+        # Residual for plasma current equation
+        resid2 = jnp.dot(hatIy, ( self.handleMyy(Iy - Iy_old) + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P) @ (Id - Id_old) ))/Rp
+        resid2 += timestep*Ip
+
+        resid = jnp.zeros_like(trial_currents)
+        resid = resid.at[0:-1].set(resid1)
+        resid = resid.at[-1].set(resid2)
+
+        return resid, Iy
+
     def F_function_curr_GS(self, trial_currents, old_state, active_voltage_vec, profilePars):
         """Full non-linear system of circuit eqs written as root problem
         in the vector of current values at time t+dt.
@@ -685,37 +727,10 @@ class nl_solver(eqx.Module):
             Residual for circuit eq and plasma current eq
         """
         
-        Id = trial_currents[:-1]
-        Ip = trial_currents[-1] * self.plasma_norm_factor
-        currents_old, psi_old, Iy_old = old_state
-        Id_old = currents_old[:-1]
-        timestep = self.dt_step
-
         # Get new GS solution corresponding to trial currents
-        psi, jProfilePars = self.assign_currents_solve_GS(trial_currents, psi_old, profilePars, rtol_NK=1e-8)
-        
-        # Calculate hatIy from psi
-        jtor = self.NK.jtor(jProfilePars, psi)
-        Iy = self.limiter_handler.Iy_from_jtor(jtor)
-        hatIy = self.limiter_handler.normalize_sum(Iy)
+        psi, _ = self.assign_currents_solve_GS(trial_currents, old_state[1], profilePars, rtol_NK=1e-6)
 
-        Rp = jnp.sum(self.plasma_resistance_1d * hatIy * hatIy)
-
-        Pm1Rm1 = self.evol_metal_curr.Pm1 @ jnp.diag(self.evol_metal_curr.Rm1)
-
-        # Residual for circuit equations
-        resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old) 
-        resid1 += jnp.matmul(Pm1Rm1,self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old) * self.plasma_norm_factor
-        resid1 += timestep * Id
-        resid1 -= timestep * (Pm1Rm1 @ active_voltage_vec)
-
-        # Residual for plasma current equation
-        resid2 = jnp.dot(hatIy, ( self.handleMyy.dot(Iy - Iy_old) + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P) @ (Id - Id_old)/self.plasma_norm_factor ))/Rp
-        resid2 += timestep*Ip
-
-        resid = jnp.zeros_like(trial_currents)
-        resid = resid.at[0:-1].set(resid1)
-        resid = resid.at[-1].set(resid2)
+        resid, Iy = self.F_function_curr(trial_currents, psi, old_state, active_voltage_vec, profilePars)
 
         new_state = (trial_currents, psi, Iy)
 
@@ -979,13 +994,23 @@ class nl_solver(eqx.Module):
         err = 0.1
         tol = 1e-3 
         while (err > tol):
+            t1=timer()
             resid, new_state = F_function(trial_curr)
-            Jmat, _ = jax.jacfwd(F_function,has_aux=True)(trial_curr)
+            t2=timer()
+            if(jnp.mod(iter,10)==0):
+                print("...Assembling Jacobian...")
+                Jmat, _ = jax.jacfwd(F_function,has_aux=True)(trial_curr)
+            t3=timer()
             update = jnp.linalg.solve(Jmat, resid)
+            t4=timer()
             err = jnp.linalg.norm(update)
             iter += 1
             print('Iterations, Error norm:', iter, err)
+            print('times:',t2-t1,t3-t2,t4-t3)
             trial_curr = trial_curr - update
+
+        resid, new_state = F_function(trial_curr)
+        print("final resid norm: ",jnp.linalg.norm(resid))
 
         return new_state
 

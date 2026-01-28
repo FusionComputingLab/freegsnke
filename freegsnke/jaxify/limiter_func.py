@@ -533,7 +533,7 @@ class Limiter_handler(eqx.Module):
         Iy : np.ndarray
             Reduced 1d plasma current vector
         """
-        Iy = jtor[self.mask_inside_limiter] * self.dRdZ
+        Iy = jtor.reshape(-1) * self.dRdZ
         return Iy
 
     def normalize_sum(self, Iy, epsilon=1e-6):
@@ -572,7 +572,7 @@ class Limiter_handler(eqx.Module):
             Reduced 1d plasma current vector, normalized to total plasma current
 
         """
-        hat_Iy = jtor[self.mask_inside_limiter]
+        hat_Iy = jtor.reshape(-1)
         hat_Iy = self.normalize_sum(hat_Iy)
         return hat_Iy
 

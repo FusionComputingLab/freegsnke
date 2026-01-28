@@ -288,7 +288,7 @@ class linear_solver(eqx.Module):
         # ord = np.argsort(evalues)
         all_timescales = -evalues  # [ord]
         all_modes = evectors  # [:, ord]
-
+        print(jnp.sort(evalues)[0:10])
         # extract just the positive (i.e. unstable) eigenvalues
         mask = all_timescales > 0
         instability_timescale = all_timescales[mask]

@@ -255,11 +255,11 @@ class linear_solver:
         # build necessary terms to incorporate forcing term from variations of the profile parameters
         # MIdot + RI = V - self.Vm1Rm12Mey_plus@self.dIydpars@d_profiles_pars_dt
         self.forcing_pars_matrix = None
-        if self.dIydtheta is not None:
-            Pm1Rm1Mey_plus = np.concatenate(
-                (self.Pm1Rm1Mey, self.Myy_hatIy0[np.newaxis] / nRp), axis=0
-            )
-            self.forcing_pars_matrix = np.matmul(Pm1Rm1Mey_plus, self.dIydtheta)
+        # if self.dIydtheta is not None:
+        #     Pm1Rm1Mey_plus = np.concatenate(
+        #         (self.Pm1Rm1Mey, self.Myy_hatIy0[np.newaxis] / nRp), axis=0
+        #     )
+        #     self.forcing_pars_matrix = np.matmul(Pm1Rm1Mey_plus, self.dIydtheta)
 
     def stepper(
         self,

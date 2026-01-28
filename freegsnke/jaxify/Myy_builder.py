@@ -90,12 +90,12 @@ from .GSstaticsolver import Greens
 #         Myy : np.ndarray
 #             Array of mutual inductances between plasma grid points
 #         """
-#         greenm = Greens(
-#             plasma_pts[:, np.newaxis, 0],
-#             plasma_pts[:, np.newaxis, 1],
-#             plasma_pts[np.newaxis, :, 0],
-#             plasma_pts[np.newaxis, :, 1],
-#         )
+        # greenm = Greens(
+        #     plasma_pts[:, np.newaxis, 0],
+        #     plasma_pts[:, np.newaxis, 1],
+        #     plasma_pts[np.newaxis, :, 0],
+        #     plasma_pts[np.newaxis, :, 1],
+        # )
 #         return 2 * np.pi * greenm
 
 
@@ -115,6 +115,8 @@ class Myy_handler(eqx.Module):
     dz_idxs: jax.Array
     gg: jax.Array
     limiter_handler: eqx.Module
+    Myy_matrix: jax.Array
+    gg_lim: jax.Array
 
     def __init__(self, limiter_handler, layer_size=5, tolerance=3):
         """Instantiates the object
@@ -159,6 +161,39 @@ class Myy_handler(eqx.Module):
             - limiter_handler.idxs_mask[1][:, jnp.newaxis]
         )
 
+        pts = jnp.concatenate(
+            (
+                self.limiter_handler.eqR.reshape(-1)[:,jnp.newaxis],
+                self.limiter_handler.eqZ.reshape(-1)[:, jnp.newaxis],
+            ),
+            axis=-1,
+        )
+        self.Myy_matrix = self.Myy(pts)
+        self.gg_lim = self.compose_Myy()
+
+    def Myy(
+        self, plasma_pts,
+    ):
+        """Calculates the matrix of mutual inductances between all plasma grid points
+
+        Parameters
+        ----------
+        plasma_pts : np.ndarray
+            Array with R and Z coordinates of all the points inside the limiter
+
+        Returns
+        -------
+        Myy : np.ndarray
+            Array of mutual inductances between plasma grid points
+        """
+        greenm = Greens(
+            plasma_pts[:, jnp.newaxis, 0],
+            plasma_pts[:, jnp.newaxis, 1],
+            plasma_pts[jnp.newaxis, :, 0],
+            plasma_pts[jnp.newaxis, :, 1],
+        )
+        return 2 * jnp.pi * greenm
+
     def grid_greens(self, R, Z):
 
         dz = Z[0, 1] - Z[0, 0]
@@ -179,13 +214,15 @@ class Myy_handler(eqx.Module):
 
         return self.gg[self.r_idxs, self.r_idxs.T, self.dz_idxs]
 
+    @jax.jit
     def dot(self, vec):
 
-        return jnp.dot(self.compose_Myy(), vec)
+        return jnp.dot(self.Myy_matrix, vec)
 
+    @jax.jit
     def matmul(self, mat):
 
-        return jnp.matmul(self.compose_Myy(), mat)
+        return jnp.matmul(self.Myy_matrix, mat)
 
     # def grid_greens(self, R, Z):
     #     """Calculates and stores the green function values on the minimal rectangular

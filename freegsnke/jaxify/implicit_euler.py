@@ -128,8 +128,8 @@ class implicit_euler_solver(eqx.Module):
             Lenght N vector of the forcing, F,  at time t
         """
         dtforcing = forcing * self.internal_timestep
-
-        for _ in range(self.n_steps):
+        nsteps = int(self.n_steps)
+        for _ in range(nsteps):
             It = self.internal_stepper(It, dtforcing)
             # self.intermediate_results[:, i] = It
 

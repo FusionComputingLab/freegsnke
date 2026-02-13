@@ -38,7 +38,7 @@ from .circuit_eq_metal import metal_currents
 from .GSstaticsolver import NKGSsolver
 # from .linear_solve import linear_solver
 from .test_Myy import Myy_handler
-# from .simplified_solve import simplified_solver_J1
+from .simplified_solve import simplified_solver_J1
 from timeit import default_timer as timer
 
 
@@ -80,6 +80,7 @@ class nl_solver(eqx.Module):
     n_metal_modes: int
     vessel_modes_greens: jax.Array
     init_state: tuple
+    simplified_solver_J1: eqx.Module
     
     def __init__(
         self,
@@ -373,6 +374,18 @@ class nl_solver(eqx.Module):
                 f"      (Note: some additional modes may be removed after Jacobian calculation if 'mode_removal=True')"
             )
         print("-----")
+        # This solves the system of circuit eqs based on an assumption
+        # for the direction of the plasma current distribution at time t+dt
+        self.simplified_solver_J1 = simplified_solver_J1(
+            Lambdam1=self.evol_metal_curr.Lambdam1,
+            P=self.evol_metal_curr.P,
+            Pm1=self.evol_metal_curr.Pm1,
+            Rm1=jnp.diag(self.evol_metal_curr.Rm1),
+            Mey=self.evol_metal_curr.Mey_matrix,
+            plasma_norm_factor=self.plasma_norm_factor,
+            plasma_resistance_1d=self.plasma_resistance_1d,
+            full_timestep=self.dt_step,
+        )
         print("Setting initial state...")
 
         init_currs = jnp.zeros(self.n_metal_modes+1)
@@ -513,8 +526,12 @@ class nl_solver(eqx.Module):
             jProfilePars,
             vessel_currents_vec,
             target_relative_tolerance=rtol_NK,
+            verbose=False,
         )
+        # nr,nz=psi_new.shape
 
+        # ppsi_new = psi_new - jnp.dot(vessel_currents_vec,self.NK.coil_greens).reshape((nr,nz))
+        
         return psi_new, jProfilePars
 
     def calculate_Iy_GS(self, trial_psi, currents, profilePars):
@@ -528,7 +545,21 @@ class nl_solver(eqx.Module):
                     )
         hatIy = self.limiter_handler.normalize_sum(Iy)
 
-        return Iy, hatIy    
+        return Iy, hatIy
+    
+    def calculate_hatIy(self, trial_currents, plasma_psi, profilePars):
+
+        nr,nz = self.eqR.shape
+        jCurr, jProfilePars = self.assign_currents(
+                                trial_currents, profilePars)
+        tpsi = jnp.dot(jCurr, self.NK.coil_green)
+
+        hatIy = self.limiter_handler.hat_Iy_from_jtor(
+                    self.NK.jtor(jProfilePars, 
+                    (plasma_psi+tpsi).reshape((nr,nz))
+                    ))
+
+        return hatIy
 
     def build_linearization(self, init_psi, currents, profilePars):
 
@@ -565,41 +596,41 @@ class nl_solver(eqx.Module):
 
     #     self.blended_hatIy = (1 - blend) * hatIy1 + blend * self.hatIy
 
-    # def currents_from_hatIy(self, hatIy1, active_voltage_vec):
-    #     """
-    #     Computes the full set of currents at time t+dt from a guess of the normalized plasma current distribution,
-    #     using the simplified circuit solver.
+    def currents_from_hatIy(self, hatIy1, hatIy0, active_voltage_vec):
+        """
+        Computes the full set of currents at time t+dt from a guess of the normalized plasma current distribution,
+        using the simplified circuit solver.
 
-    #     Parameters
-    #     ----------
-    #     hatIy1 : np.array
-    #         Guess for the normalized plasma current distribution at time t+dt (sum=1, reduced plasma domain).
-    #     active_voltage_vec : np.array
-    #         Voltages applied to the active coils between t and t+dt.
+        Parameters
+        ----------
+        hatIy1 : np.array
+            Guess for the normalized plasma current distribution at time t+dt (sum=1, reduced plasma domain).
+        active_voltage_vec : np.array
+            Voltages applied to the active coils between t and t+dt.
 
-    #     Returns
-    #     -------
-    #     np.array
-    #         Full current vector at t+dt, matching the format of self.currents_vec.
+        Returns
+        -------
+        np.array
+            Full current vector at t+dt, matching the format of self.currents_vec.
 
-    #     Workflow
-    #     --------
-    #     1. Computes a blended plasma distribution using `make_blended_hatIy`.
-    #     2. Computes `Myy_hatIy_left = self.handleMyy.dot(blended_hatIy)`.
-    #     3. Calls `self.simplified_solver_J1.stepper` to solve for all currents, given the blended distribution
-    #     and applied coil voltages.
-    #     """
-    #     self.make_blended_hatIy(hatIy1)
-    #     Myy_hatIy_left = self.handleMyy.dot(self.blended_hatIy)
-    #     current_from_hatIy = self.simplified_solver_J1.stepper(
-    #         It=self.currents_vec,
-    #         hatIy_left=self.blended_hatIy,
-    #         hatIy_0=self.hatIy,
-    #         hatIy_1=hatIy1,
-    #         active_voltage_vec=active_voltage_vec,
-    #         Myy_hatIy_left=Myy_hatIy_left,
-    #     )
-    #     return current_from_hatIy
+        Workflow
+        --------
+        1. Computes a blended plasma distribution using `make_blended_hatIy`.
+        2. Computes `Myy_hatIy_left = self.handleMyy.dot(blended_hatIy)`.
+        3. Calls `self.simplified_solver_J1.stepper` to solve for all currents, given the blended distribution
+        and applied coil voltages.
+        """
+        # self.make_blended_hatIy(hatIy1)
+        Myy_hatIy_left = self.handleMyy.dot(hatIy1)
+        current_from_hatIy = self.simplified_solver_J1.stepper(
+            It=self.currents_vec,
+            hatIy_left=hatIy1,
+            hatIy_0=hatIy0,
+            hatIy_1=hatIy1,
+            active_voltage_vec=active_voltage_vec,
+            Myy_hatIy_left=Myy_hatIy_left,
+        )
+        return current_from_hatIy
 
     # def hatIy1_iterative_cycle(self, hatIy1, active_voltage_vec, rtol_NK):
     #     """
@@ -669,16 +700,29 @@ class nl_solver(eqx.Module):
     #     return hatIy1
 
     @jax.jit
-    def F_function_curr(self, trial_currents, trial_psi, old_state, active_voltage_vec, profilePars):
+    def F_function_GS(self, trial_currents, trial_ppsi, profilePars):
+        jCurr, jProfilePars = self.assign_currents(
+                                trial_currents, profilePars)
+                       
+        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
+
+        return self.NK.F_function(trial_ppsi, trial_tpsi, jProfilePars)
+
+    @jax.jit
+    def F_function_curr(self, trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars):
         
         Id = trial_currents[:-1]
         Ip = trial_currents[-1] * self.plasma_norm_factor
         currents_old, _, Iy_old = old_state
         Id_old = currents_old[:-1]
         timestep = self.dt_step
-        profileParsIp = (Ip, profilePars)
+        jCurr, profileParsIp = self.assign_currents(
+                                trial_currents, profilePars)
 
         # Calculate hatIy from psi
+        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
+        nr,nz = old_state[1].shape
+        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr,nz))
         jtor = self.NK.jtor(profileParsIp, trial_psi)
         Iy = self.limiter_handler.Iy_from_jtor(jtor)
         hatIy = self.limiter_handler.normalize_sum(Iy)
@@ -702,6 +746,52 @@ class nl_solver(eqx.Module):
         resid = resid.at[-1].set(resid2)
 
         return resid, Iy
+    
+    @jax.jit
+    def F_function_curr_psi(self, trial_x, old_state, active_voltage_vec, profilePars):
+
+        nr,nz=old_state[1].shape
+        ipsi=nr*nz
+        trial_currents = trial_x[ipsi:]
+        trial_ppsi = trial_x[:ipsi]
+        
+        resid_psi = self.F_function_GS(trial_currents, trial_ppsi, profilePars)
+
+        resid_curr, _ = self.F_function_curr(trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars)
+
+        resid = jnp.concatenate([resid_psi, resid_curr])
+
+        return resid
+    
+    @jax.jit
+    def F_function_curr_it(self, trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars):
+
+        jCurr, profileParsIp = self.assign_currents(
+                                trial_currents, profilePars)
+
+        # Calculate hatIy from psi
+        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
+        nr,nz = old_state[1].shape
+        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr,nz))
+        jtor = self.NK.jtor(profileParsIp, trial_psi)
+        Iy = self.limiter_handler.Iy_from_jtor(jtor)
+        hatIy = self.limiter_handler.normalize_sum(Iy)
+
+        Iy0 = old_state[2]
+        hatIy0 = self.limiter_handler.normalize_sum(Iy0)
+        Myy_hatIy_left = self.handleMyy(hatIy)
+        iterated_currs = self.simplified_solver_J1.stepper(
+                    It=old_state[0],
+                    hatIy_left=hatIy,
+                    hatIy_0=hatIy0,
+                    hatIy_1=hatIy,
+                    active_voltage_vec=active_voltage_vec,
+                    Myy_hatIy_left=Myy_hatIy_left,
+                            )
+                
+        current_res = iterated_currs - trial_currents
+
+        return current_res, Iy
 
     def F_function_curr_GS(self, trial_currents, old_state, active_voltage_vec, profilePars):
         """Full non-linear system of circuit eqs written as root problem
@@ -728,9 +818,17 @@ class nl_solver(eqx.Module):
         """
         
         # Get new GS solution corresponding to trial currents
-        psi, _ = self.assign_currents_solve_GS(trial_currents, old_state[1], profilePars, rtol_NK=1e-6)
-
-        resid, Iy = self.F_function_curr(trial_currents, psi, old_state, active_voltage_vec, profilePars)
+        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
+        tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        psi = self.NK.solve(old_state[1],
+                            jProfilePars,
+                            jCurr,
+                            target_relative_tolerance=1e-8,
+                            verbose=False,
+                            )
+        trial_ppsi = psi.reshape(-1)-tpsi
+        
+        resid, Iy = self.F_function_curr(trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars)
 
         new_state = (trial_currents, psi, Iy)
 
@@ -939,6 +1037,7 @@ class nl_solver(eqx.Module):
         trial_state,
         old_state,
         profile_parameters,
+        Jmat = None,
     ):
         """
         Advance the system by one timestep using a nonlinear Newton-Krylov (NK) stepper.
@@ -997,9 +1096,9 @@ class nl_solver(eqx.Module):
             t1=timer()
             resid, new_state = F_function(trial_curr)
             t2=timer()
-            if(jnp.mod(iter,10)==0):
+            if((Jmat is None) and (jnp.mod(iter,10)==0)):
                 print("...Assembling Jacobian...")
-                Jmat, _ = jax.jacfwd(F_function,has_aux=True)(trial_curr)
+                Jmat, _ = jax.jacrev(F_function,has_aux=True)(trial_curr)
             t3=timer()
             update = jnp.linalg.solve(Jmat, resid)
             t4=timer()

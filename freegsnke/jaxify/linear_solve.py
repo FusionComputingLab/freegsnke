@@ -129,7 +129,7 @@ class linear_solver(eqx.Module):
 
         self.plasma_resistance_1d = plasma_resistance_1d
         self.hatIy0 = hatIy
-        self.Myy_hatIy0 = handleMyy.dot(hatIy)
+        self.Myy_hatIy0 = handleMyy(hatIy)
         self.set_linearization_point(Jacobians)
         
         # # dummy vessel voltage vector
@@ -244,7 +244,7 @@ class linear_solver(eqx.Module):
         self,
         It,
         active_voltage_vec,
-        dtheta_dt,
+        # dtheta_dt,
     ):
         """Executes the time advancement. Uses the implicit_euler instance.
 
@@ -260,13 +260,16 @@ class linear_solver(eqx.Module):
         """
 
         # baseline forcing term (from the active coil voltages)
-        self.empty_U[: self.n_active_coils] = active_voltage_vec
-        self.forcing[:-1] = np.dot(self.Pm1Rm1, self.empty_U)
-        self.forcing[-1] = 0.0
+        empty_U = jnp.zeros(self.Pm1Rm1.shape[1])
+        empty_U = active_voltage_vec
+
+        forcing = jnp.zeros(self.n_independent_vars + 1)
+        forcing = forcing.at[:-1].set(jnp.dot(self.Pm1Rm1, empty_U))
+        forcing = forcing.at[-1].set(0.0)
 
         # additional forcing due to the time derivative of profile parameters
-        if self.forcing_pars_matrix is not None:
-            self.forcing -= np.dot(self.forcing_pars_matrix, dtheta_dt)
+        # if self.forcing_pars_matrix is not None:
+        #     self.forcing -= np.dot(self.forcing_pars_matrix, dtheta_dt)
 
         Itpdt = self.solver.full_stepper(It, forcing)
 

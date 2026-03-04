@@ -833,6 +833,47 @@ class nl_solver(eqx.Module):
         new_state = (trial_currents, psi, Iy)
 
         return resid, new_state
+    
+    @jax.jit
+    def Jac_function_curr_GS(self, trial_state, old_state, voltage_vec, profilePars):
+
+        curr = trial_state[0]
+        psi = trial_state[1]
+        jCurr, _ = self.assign_currents(curr, profilePars)
+        ppsi = psi.reshape(-1) - jnp.dot(jCurr, self.NK.coil_green)
+        
+        # 3. Jacobians w.r.t. curr and ppsi
+        Jacs, _ = jax.jacrev(
+            self.F_function_curr,
+            argnums=(0, 1),
+            has_aux=True
+        )(curr, ppsi, old_state, voltage_vec, profilePars)
+        J22, J21 = Jacs
+
+        _, vjp_gs = jax.vjp(lambda p: self.F_function_GS(curr, p, profilePars), ppsi)
+        # Solve for Lambda: This is the 'linear solve' step on the grid
+        # We solve (dG/dpsi)^T * lambda = J21 for each circuit equation
+        # def solve_adjoint(j21_row):
+        #     # This uses your existing linear solver/preconditioner
+        #     return solver.linear_solve_gs_transpose(vjp_gs, j21_row)
+        def op_vjp_gs(b_flat):
+            out_flat = vjp_gs(b_flat)[0]
+            return out_flat
+        
+        def solve_with_gmres(b):
+            return jax.scipy.sparse.linalg.gmres(op_vjp_gs,b,x0=b,restart=10,solve_method='incremental',atol=1e-6)[0]
+
+        lambdas = jax.vmap(solve_with_gmres)(J21)
+
+        # Now compute Jpert = Λ @ (∂G/∂I) without forming ∂G/∂I.
+        # Using VJP wrt currents: (lam @ dG/dI) == (J^T lam)^T with J = dG/dI
+        _, vjp_I = jax.vjp(lambda c: self.F_function_GS(c, ppsi, profilePars), curr)
+
+        # Each row i: row_i = J^T lam_i  (shape (n_curr,))
+        # Stack rows to get (n_curr, n_curr)
+        Jpert = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
+
+        return J22 - Jpert   
 
     # def F_function_psi(self, trial_plasma_psi, active_voltage_vec, rtol_NK):
     #     """
@@ -1037,7 +1078,12 @@ class nl_solver(eqx.Module):
         trial_state,
         old_state,
         profile_parameters,
-        Jmat = None,
+        Jac = None,
+        method='broyden',
+        tol_curr=1e-3,
+        tol_NK_GS=1e-8,
+        max_solving_iterations=20,
+        verbose=1,
     ):
         """
         Advance the system by one timestep using a nonlinear Newton-Krylov (NK) stepper.
@@ -1083,35 +1129,70 @@ class nl_solver(eqx.Module):
             If the nonlinear solve does not converge within ``max_solving_iterations``.
         """
 
-        def F_function(x):
-            return self.F_function_curr_GS(x, old_state, active_voltage_vec, profile_parameters)
+        trial_curr, trial_psi, _ = trial_state
+        iterations = 0
 
-        trial_curr, _, _ = trial_state
+        # --- Initial residual (common to both methods) ---
+        resid, state_after_resid = self.F_function_curr_GS(
+            trial_curr, old_state, active_voltage_vec, profile_parameters
+        )
+        err = jnp.linalg.norm(resid)
+    
+        if verbose:
+            print(f"Initial residual = {err:.3e}")
 
-        # Newton-Raphson method for timestep
-        iter = 0
-        err = 0.1
-        tol = 1e-3 
-        while (err > tol):
-            t1=timer()
-            resid, new_state = F_function(trial_curr)
-            t2=timer()
-            if((Jmat is None) and (jnp.mod(iter,10)==0)):
-                print("...Assembling Jacobian...")
-                Jmat, _ = jax.jacrev(F_function,has_aux=True)(trial_curr)
-            t3=timer()
-            update = jnp.linalg.solve(Jmat, resid)
-            t4=timer()
-            err = jnp.linalg.norm(update)
-            iter += 1
-            print('Iterations, Error norm:', iter, err)
-            print('times:',t2-t1,t3-t2,t4-t3)
-            trial_curr = trial_curr - update
+        # --- Both methods require initial Jacobian ---
+        if Jac is None:
+            Jac = self.Jac_function_curr_GS(trial_state,old_state,active_voltage_vec,profile_parameters)
 
-        resid, new_state = F_function(trial_curr)
-        print("final resid norm: ",jnp.linalg.norm(resid))
+        # -------------------------
+        #     MAIN ITERATION
+        # -------------------------
+        while (err > tol_curr) and (iterations < max_solving_iterations):
 
-        return new_state
+            # Solve J * delta = -residual
+            delta = jnp.linalg.solve(Jac, -resid)
+            new_curr = trial_curr + delta
+
+            # New residual using GS evaluation
+            new_resid, new_state = self.F_function_curr_GS(
+                new_curr, old_state, active_voltage_vec, profile_parameters
+            )
+
+            if method == "vjp":
+                # ==============================================
+                #        FULL NEWTON VIA ADJOINT VJP
+                # ==============================================
+                Jac = self.Jac_function_curr_GS(new_state,old_state,active_voltage_vec,profile_parameters)
+
+            elif method == "broyden":
+                # ==============================================
+                #           QUASI-NEWTON BROYDEN
+                # =============================================
+
+                # Rank-1 update
+                s = new_curr - trial_curr
+                y = new_resid - resid
+                denom = jnp.dot(s, s)
+
+                if denom == 0.0:
+                    raise RuntimeError("Zero denominator in Broyden update.")
+
+                Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
+
+            # Update state
+            trial_curr = new_curr
+            resid = new_resid
+            state_after_resid = new_state
+            
+            # --- Update residual norm ---
+            err = jnp.linalg.norm(resid)
+            iterations += 1
+            if verbose:
+                print(f"\nIteration {iterations}, residual {err:.3e} using method={method}")
+
+        # Final state:
+        return state_after_resid, Jac      
 
     # def unstable_mode_deformations(self, starting_dI=50, rtol_NK=1e-7, target_dIy=2e-3):
     #     """

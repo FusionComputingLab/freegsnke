@@ -261,7 +261,8 @@ class linear_solver(eqx.Module):
 
         # baseline forcing term (from the active coil voltages)
         empty_U = jnp.zeros(self.Pm1Rm1.shape[1])
-        empty_U = active_voltage_vec
+        n_active_coils=active_voltage_vec.size
+        empty_U = empty_U.at[:n_active_coils].set(active_voltage_vec)
 
         forcing = jnp.zeros(self.n_independent_vars + 1)
         forcing = forcing.at[:-1].set(jnp.dot(self.Pm1Rm1, empty_U))

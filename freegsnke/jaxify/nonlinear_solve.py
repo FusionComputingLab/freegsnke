@@ -80,7 +80,7 @@ class nl_solver(eqx.Module):
     n_metal_modes: int
     vessel_modes_greens: jax.Array
     init_state: tuple
-    simplified_solver_J1: eqx.Module
+    # simplified_solver_J1: eqx.Module
     
     def __init__(
         self,
@@ -376,16 +376,17 @@ class nl_solver(eqx.Module):
         print("-----")
         # This solves the system of circuit eqs based on an assumption
         # for the direction of the plasma current distribution at time t+dt
-        self.simplified_solver_J1 = simplified_solver_J1(
-            Lambdam1=self.evol_metal_curr.Lambdam1,
-            P=self.evol_metal_curr.P,
-            Pm1=self.evol_metal_curr.Pm1,
-            Rm1=jnp.diag(self.evol_metal_curr.Rm1),
-            Mey=self.evol_metal_curr.Mey_matrix,
-            plasma_norm_factor=self.plasma_norm_factor,
-            plasma_resistance_1d=self.plasma_resistance_1d,
-            full_timestep=self.dt_step,
-        )
+        # NOT BEING USED
+        # self.simplified_solver_J1 = simplified_solver_J1(
+        #     Lambdam1=self.evol_metal_curr.Lambdam1,
+        #     P=self.evol_metal_curr.P,
+        #     Pm1=self.evol_metal_curr.Pm1,
+        #     Rm1=jnp.diag(self.evol_metal_curr.Rm1),
+        #     Mey=self.evol_metal_curr.Mey_matrix,
+        #     plasma_norm_factor=self.plasma_norm_factor,
+        #     plasma_resistance_1d=self.plasma_resistance_1d,
+        #     full_timestep=self.dt_step,
+        # )
         print("Setting initial state...")
 
         init_currs = jnp.zeros(self.n_metal_modes+1)
@@ -731,11 +732,15 @@ class nl_solver(eqx.Module):
 
         Pm1Rm1 = self.evol_metal_curr.Pm1 @ jnp.diag(self.evol_metal_curr.Rm1)
 
+        full_vec = jnp.zeros(Pm1Rm1.shape[1])
+        n_active_coils=active_voltage_vec.size
+        full_vec = full_vec.at[:n_active_coils].set(active_voltage_vec)
+
         # Residual for circuit equations
         resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old) 
         resid1 += jnp.matmul(Pm1Rm1,self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old)
         resid1 += timestep * Id
-        resid1 -= timestep * (Pm1Rm1 @ active_voltage_vec)
+        resid1 -= timestep * (Pm1Rm1 @ full_vec)
 
         # Residual for plasma current equation
         resid2 = jnp.dot(hatIy, ( self.handleMyy(Iy - Iy_old) + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P) @ (Id - Id_old) ))/Rp

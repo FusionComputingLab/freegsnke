@@ -1,12 +1,10 @@
+import jax
 import jax.numpy as jnp
 import equinox as eqx
-import jax
+from jax.experimental import sparse as jexsp
 
-import jax
-import jax.numpy as jnp
+import freegs4e
 
-import jax
-import jax.numpy as jnp
 from typing import Callable
 
 
@@ -156,6 +154,20 @@ def thomas_solve_fused_multi_rhs(dl, diag, du, rhs):
 		out_axes=2
 	)
 	return solve_one_rhs(rhs)
+
+class SparseLUSolver(eqx.Module):
+	A: jax.Array
+
+	def __init__(self, R, Z):
+		nx,ny=R.shape
+		generator=freegs4e.gradshafranov.GSsparse4thOrder(R[0,0],R[-1,0],Z[0,0],Z[0,-1])
+		self.A = jexsp.BCSR.from_scipy_sparse(generator(nx,ny))
+		
+	def __call__(self, rhs):
+		return jexsp.linalg.spsolve(self.A.data,
+									self.A.indices,
+									self.A.indptr,
+									rhs.reshape(-1))
 
 # DST method
 class DSTSolver(eqx.Module):

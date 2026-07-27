@@ -1,33 +1,15 @@
 import numpy as np
 import jax
 import jax.numpy as jnp
-import freegs4e
-from . import nk_solver
-import interpax as ix
 import lineax as lx
-import jax.scipy as jsp
 import equinox as eqx
-from timeit import default_timer as timer
+
 from functools import partial
-import warnings
-from jax.experimental import sparse as jexsp
-from . import full_mask
-from . import dstsolver
+from .plasma_domain import build_plasma_domain
+from .greens import Greens, mu0
 
-# Physical constants
-mu0 = 4e-7 * jnp.pi
-
-class SparseLUSolver(eqx.Module):
-    A: jax.Array
-
-    def __init__(self, A):
-        self.A = A
-        
-    def __call__(self, rhs):
-        return jexsp.linalg.spsolve(self.A.data,
-                                    self.A.indices,
-                                    self.A.indptr,
-                                    rhs.reshape(-1))
+from . import gs_solver
+from . import nk_solver
 
 class KrylovSolver(eqx.Module):
     solver: lx.GMRES = eqx.field(static=True)
@@ -117,14 +99,11 @@ class NKGSsolver(eqx.Module):
         ncoils = eq._vgreen.shape[0]
         self.coil_green=jnp.array(eq._vgreen.reshape((ncoils,nx*ny)))
 
-        #linear solver for del*Psi=RHS
-        generator=freegs4e.gradshafranov.GSsparse4thOrder(eq.R[0,0],eq.R[-1,0],eq.Z[0,0],eq.Z[0,-1])
-        
+        #linear solver for del*Psi=RHS        
         if (linear_solver=='sparse-lu'):
-            A = jexsp.BCSR.from_scipy_sparse(generator(nx,ny))
-            self.linear_GS_solver = SparseLUSolver(A)
+            self.linear_GS_solver = gs_solver.SparseLUSolver(R,Z)
         elif linear_solver=='dst':
-            self.linear_GS_solver = dstsolver.DSTSolver(R,Z)
+            self.linear_GS_solver = gs_solver.DSTSolver(R,Z)
         else :
             raise ValueError(f"Solver type {linear_solver} not recognized")
         
@@ -162,12 +141,6 @@ class NKGSsolver(eqx.Module):
         ppsi=jnp.asarray(eq.plasma_psi.reshape(-1))
         tpsi=jnp.asarray(eq.tokamak.getPsitokamak(vgreen=eq._vgreen).reshape(-1))
         self.F_function(ppsi,tpsi,init_params)
-        # self.F_function2(ppsi,tpsi,init_params)
-        # zeromach = jnp.asarray(jnp.pi)
-		# while (1.0+zeromach/2.0 > 1.0):
-		# 	zeromach = zeromach/2.0
-
-		# self.minprec = 2.*zeromach
 
     @jax.jit
     def gs_oper(self, psi):
@@ -212,172 +185,7 @@ class NKGSsolver(eqx.Module):
         return b
 
     @jax.jit
-    def critpoints(self, psi):
-        """
-        Calculate the critical (O-,X-) points 
-
-        Arguments:
-        ----------
-        psi: jax.Array of size (nx,ny)
-             Total Psi (plasma + metal)
-        Returns:
-        --------
-        oo: jax.Array of size (critsize,3)
-            O-Points in an array with static size
-            Each row has (R_o, Z_o, Psi_o)
-        xx: jax.Array of size (critsize,3)
-            O-Points in an array with static size
-            Each row has (R_x, Z_x, Psi_x)
-
-        critsize is needed to ensure that the output
-        of the function is always the same size so that
-        JAX can trace the function. This means that not 
-        all the values in the array are physical, and
-        we only use the top few as needed.
-        """
-
-        dR = self.R[1, 0] - self.R[0, 0]
-        dZ = self.Z[0, 1] - self.Z[0, 0]
-        r1d = self.R[:,0]
-        z1d = self.Z[0,:]
-        f_psi = ix.Interpolator2D(r1d,z1d,psi)
-
-        Bp2=jnp.zeros_like(psi)
-        psiR=Bp2.copy()
-        psiZ=Bp2.copy()
-        psiR=psiR.at[1:-1,1:-1].set(0.5*(psi[2:,1:-1]-psi[:-2,1:-1])/dR)
-        psiZ=psiZ.at[1:-1,1:-1].set(0.5*(psi[1:-1,2:]-psi[1:-1,:-2])/dZ)
-
-        Bp2=Bp2.at[:,:].set((psiR**2 + psiZ**2))
-
-        nx, ny = Bp2.shape
-        # start off by finding coarse values of Bp2 closest to 0.0 as in Ben Dudsons's routine
-        A=Bp2
-        A2=jnp.zeros_like(A)
-
-        A2=A2.at[1:-1,1:-1].set(jnp.where(
-            (A[1:-1,1:-1]<A[:-2,1:-1]) &
-            (A[1:-1,1:-1]<A[2:,1:-1]) &
-            (A[1:-1,1:-1]<A[1:-1:,:-2]) &
-            (A[1:-1,1:-1]<A[1:-1:,2:]) &
-            (A[1:-1,1:-1]<A[2:,2:]) &
-            (A[1:-1,1:-1]<A[2:,:-2]) &
-            (A[1:-1,1:-1]<A[:-2,2:]) &
-            (A[1:-1,1:-1]<A[:-2,:-2]),1,0))
-
-        ir, iz = jnp.nonzero(A2,size=min(nx,ny)//2)
-
-        @jax.jit
-        def _calc_point(i,j):
-            fR , fZ = psiR[i,j], psiZ[i,j]
-            fRR = (psi[i+1,j]-2*psi[i,j]+psi[i-1,j])/dR**2
-            fZZ = (psi[i,j+1]-2*psi[i,j]+psi[i,j-1])/dZ**2
-            fRZ = 0.25*(psi[i+1,j+1] + psi[i-1,j-1] -psi[i-1,j+1] - psi[i+1,j-1] )/(dR*dZ)
-            det = fRR*fZZ-fRZ**2
-            delta_R = -(fR*fZZ-fRZ*fZ)/det
-            delta_Z = -(fZ*fRR-fRZ*fR)/det
-
-            return det, delta_R, delta_Z
-
-        _calc_point_vmap=jax.vmap(_calc_point,in_axes=(0,0))
-
-        det, deltaR, deltaZ = _calc_point_vmap(ir,iz)
-        est_psi = psi[ir,iz]+0.5*(psiR[ir,iz]*deltaR + psiZ[ir,iz]*deltaZ)
-        est_R, est_Z = self.R[ir,iz] + deltaR, self.Z[ir,iz] + deltaZ
-        optmsk = jnp.where((jnp.abs(deltaR)<1.5*dR) & (jnp.abs(deltaZ)<1.5*dZ) & (det>0.0) & (ir>0),1,-1000)
-        xptmsk = jnp.where((jnp.abs(deltaR)<1.5*dR) & (jnp.abs(deltaZ)<1.5*dZ) & (det<0.0) & (ir>0),1,-1000)
-
-        opoints = jnp.vstack((optmsk*est_R,optmsk*est_Z,optmsk*est_psi)).T
-        xpoints = jnp.vstack((xptmsk*est_R,xptmsk*est_Z,xptmsk*est_psi)).T
-        
-        # Find primary O-point by sorting by distance from middle of domain
-        Rmid = 0.5 * (self.R[-1, 0] + self.R[0, 0])
-        Zmid = 0.5 * (self.Z[0, -1] + self.Z[0, 0])
-        Dmid = (opoints[:,0] - Rmid) ** 2 + (opoints[:,1]-Zmid) **2
-        isort = jnp.argsort(Dmid)
-
-        opoints=opoints[isort,:]
-
-        def _check_xpoint(xpt):
-            [r0,z0,psi0]=opoints[0,:]
-            [rx,zx,psix]=xpt
-            rl=jnp.linspace(r0,rx,21)
-            zl=jnp.linspace(z0,zx,21)
-            fpsil=f_psi(rl,zl)
-            psil=jnp.sign(psix-psi0)*fpsil
-            psimax=jnp.amax(psil)
-            idmin = jnp.argmin(psil)
-            xcheck = (psimax-psil[-1])/(psimax-psil[0])<0.001
-            ocheck = ((rl[idmin]-r0)**2 + (zl[idmin]-z0)**2)<1e-4
-
-            return jnp.logical_and(xcheck,ocheck)
-
-        # Check xpoints to ensure they are valid using monotinicity principle
-        _check_xpoint_vmap=jax.vmap(_check_xpoint)
-        xocheck = _check_xpoint_vmap(xpoints)
-        xptfilt = jnp.where(xocheck,1,1000)
-        xpoints = xpoints.at[:,2].set(xpoints[:,2]*xptfilt)
-
-        # Sort X-points by distance to primary O-point in psi space
-        psi_axis = opoints[0,2]
-        Daxis = (xpoints[:,2] - psi_axis) ** 2
-        xsort = jnp.argsort(Daxis)
-
-        xpoints=xpoints[xsort,:]
-
-        return opoints, xpoints
-
-    @jax.jit
-    def mask(self, psi, opoint, xpoint):
-        """
-        Calculate the physical plasma domain 
-
-        Arguments:
-        ----------
-        psi: jax.Array of size (nx,ny)
-            Total Psi (plasma + metal)
-        oo: jax.Array of size (critsize,3)
-            O-Points in an array with static size
-            Each row has (R_o, Z_o, Psi_o)
-
-        xx: jax.Array of size (critsize,3)
-            O-Points in an array with static size
-            Each row has (R_x, Z_x, Psi_x)
-
-        Returns:
-        --------
-        mask: jax.Array of size (nx,ny)
-            Integer array defining 1 in plasma domain
-            and 0 outside plasma domain.
-        """
-
-        # mask=jnp.zeros(psi.shape)
-
-        # Ro, Zo, psio = opoint[0]
-        # Rx, Zx, psix = xpoint[0]
-
-        # # Normalise psi
-        # psin = (psi - psio) / (psix - psio)
-
-        # # Condition that 0 < psin < 1
-        # s1=(psin>=0)*(psin<=1)
-
-        # # Condition that (R-Rx)*(R0-Rx) + (Z-Zx)*(Z0-ZX) > 0
-        # m2=(self.R-Rx)*(Ro-Rx) + (self.Z-Zx)*(Zo-Zx)
-        # s2=(m2>0)
-
-        # m3=(self.R-xpoint[1,0])*(Ro-xpoint[1,0]) + (self.Z-xpoint[1,1])*(Zo-xpoint[1,1])
-        # s3=(m3>0)
-
-        # mask=s1*s2*s3
-
-        mask = full_mask.inside_mask(self.R, self.Z,
-                                   psi, opoint, xpoint)
-
-        return mask
-
-    @jax.jit
-    def jtor(self, profilePars, psi, check_limited=True):
+    def jtor(self, profilePars, psi):
         """
         Calculate the toroidal plasma current 
 
@@ -394,31 +202,17 @@ class NKGSsolver(eqx.Module):
             Toroidal plasma current density
         """
 
-        opts, xpts = self.critpoints(psi)
-        diverted_mask = self.mask(psi, opts, xpts)
-        psib = xpts[0,2]
-
-        if (check_limited):
-            dmask_inside_limiter = diverted_mask*self.limiter.mask_inside_limiter 
-            psi_bound, limiter_mask = self.limiter.core_mask_limiter(
-                                        self.R, self.Z, 
-                                        psi, psib, 
-                                        dmask_inside_limiter, 
-                                        self.limiter.limiter_mask_out)
-            lmask_sum = jnp.sum(limiter_mask * self.limiter.mask_inside_limiter)
-
-            # Quantities to calculate Jtor inside plasma core
-            plasma_domain_mask = jnp.where(lmask_sum==0,
-                                    dmask_inside_limiter,
-                                    limiter_mask)
-            psi_bndry = jnp.where(lmask_sum==0,psib,psi_bound)
-        else:
-            plasma_domain_mask = diverted_mask
-            psi_bndry = psib
-
-        psi_axis = opts[0,2]
+        pldomain = build_plasma_domain(
+                            self.R,
+                            self.Z,
+                            self.limiter,
+                            psi
+                            )
+        
         jtor = self.profile.jtor(self, profilePars, psi, 
-                    psi_axis, psi_bndry, plasma_domain_mask)
+                    pldomain.psi_axis,
+                    pldomain.psi_boundary, 
+                    pldomain.mask)
 
         return jtor
 
@@ -1101,107 +895,3 @@ def _jnksolve_jvp(solver, solver_params, primals, tangents):
     primal_out = opsi
 
     return (primal_out, tangent_out)
-
-@jax.jit
-def Greens(Rc, Zc, R, Z):
-    """
-    Calculate poloidal flux at (R,Z) due to a unit current
-    at (Rc,Zc) using Greens function
-
-    """
-
-    # Detect the precision of the input
-    dtype = R.dtype
-    eps = jnp.finfo(dtype).eps * 10.0  # Use a small multiple of the machine limit
-
-    # Calculate k^2
-    k2 = 4.0 * R * Rc / ((R + Rc) ** 2 + (Z - Zc) ** 2)
-
-    # Clip to between 0 and 1 to avoid nans e.g. when coil is on grid point
-    k2 = jnp.clip(k2, eps, 1.0 - eps)
-    k = jnp.sqrt(k2)
-
-    # Note definition of ellipk, ellipe in scipy is K(k^2), E(k^2)
-    return (
-        (mu0 / (2.0 * jnp.pi))
-        * jnp.sqrt(R * Rc)
-        * ((2.0 - k2) * ellipk(k2) - 2.0 * ellipe(k2))
-        / k
-    )
-
-# Elliptical functions
-# Polynomial expressions taken from
-# Methods and Programs for Mathematical Functions
-# by Stephen L. Moshier, E. Horwood, 1989
-# https://www.moshier.net/methprog.pdf
-# pages 387 and 392
-
-@jax.custom_jvp
-def ellipk(m):
-    A=jnp.array([1.37982864606273237150E-4,
-                2.28025724005875567385E-3,
-                7.97404013220415179367E-3,
-                9.85821379021226008714E-3,
-                6.87489687449949877925E-3,
-                6.18901033637687613229E-3,
-                8.79078273952743772254E-3,
-                1.49380448916805252718E-2,
-                3.08851465246711995998E-2,
-                9.65735902811690126535E-2,
-                1.38629436111989062502E0
-                ])
-    B=jnp.array([2.94078955048598507511E-5,
-                9.14184723865917226571E-4,
-                5.94058303753167793257E-3,
-                1.54850516649762399335E-2,
-                2.39089602715924892727E-2,
-                3.01204715227604046988E-2,
-                3.73774314173823228969E-2,
-                4.88280347570998239232E-2,
-                7.03124996963957469739E-2,
-                1.24999999999870820058E-1,
-                4.99999999999999999821E-1
-                ])
-    return jnp.polyval(A,1-m) - jnp.log(1-m)*jnp.polyval(B,1-m)
-
-@ellipk.defjvp
-def _ellipk_jvp(primals, tangents):
-    m, = primals
-    m_dot, = tangents
-    dKdk = m_dot*((ellipe(m)/((2*m)*(1-m))) - (ellipk(m)/(2*m)))
-    return ellipk(m), dKdk
-
-@jax.custom_jvp
-def ellipe(m):
-    A=jnp.array([1.53552577301013293365E-4,
-                2.50888492163602060990E-3,
-                8.68786816565889628429E-3,
-                1.07350949056076193403E-2,
-                7.77395492516787092951E-3,
-                7.58395289413514708519E-3,
-                1.15688436810574127319E-2,
-                2.18317996015557253103E-2,
-                5.68051945617860553470E-2,
-                4.43147180560990850618E-1,
-                1.00000000000000000299E0
-                ])
-    B=jnp.array([3.27954898576485872656E-5,
-                1.00962792679356715133E-3,
-                6.50609489976927491433E-3,
-                1.68862163993311317300E-2,
-                2.61769742454493659583E-2,
-                3.34833904888224918614E-2,
-                4.27180926518931511717E-2,
-                5.85936634471101055642E-2,
-                9.37499997197644278445E-2,
-                2.49999999999888314361E-1
-                ])
-
-    return jnp.polyval(A,1-m) - jnp.log(1-m)*((1-m)*jnp.polyval(B,1-m))
-
-@ellipe.defjvp
-def _ellipe_jvp(primals, tangents):
-    m, = primals
-    m_dot, = tangents
-    dEdk = m_dot*(ellipe(m)-ellipk(m))/(2.0*m)
-    return ellipe(m), dEdk

@@ -54,3 +54,4 @@ work/
 .virtual_documents/
 .netlify
 .github/copilot-instructions.md
+AGENTS.md

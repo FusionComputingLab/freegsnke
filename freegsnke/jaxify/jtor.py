@@ -4,8 +4,7 @@ import jax
 import jax.scipy as jsp
 import equinox as eqx
 
-# Physical constants
-mu0 = 4e-7 * jnp.pi
+from .greens import mu0
 
 class JConstrainPaxisIp(eqx.Module):
 
@@ -58,6 +57,82 @@ class JConstrainPaxisIp(eqx.Module):
         # Toroidal current
         Jtor = L * (Beta0 * solver.R / Raxis 
                 + (1 - Beta0) * Raxis / solver.R) * jtorshape
+
+        return Jtor
+
+class JConstrainBetapIp(eqx.Module):
+
+    init_params: jax.Array
+
+    def __init__(self, betap, Ip, fvac, alpha_m=1.0, alpha_n=2.0, Raxis=1.0):
+
+        self.init_params = (jnp.array(Ip),jnp.array([alpha_m, alpha_n, betap, Raxis]))
+
+    @jax.jit    
+    def jtor(self, solver, profilePars, psi, psia, psib, plasmadomain):
+
+        # Extract profile information
+        Ip=profilePars[0]
+        alpha_m=profilePars[1][0]
+        alpha_n=profilePars[1][1]
+        betap=profilePars[1][2]
+        Raxis=profilePars[1][3]
+
+        # Normalised psi
+        psi_norm = (psi - psia) / (psib - psia)
+
+        # Current profile shape
+        jtorshape = (1.0 - jnp.clip(psi_norm, 0.0, 1.0) ** alpha_m) ** alpha_n
+        jtorshape = jtorshape * plasmadomain
+
+        # Now apply constraints to define constants
+        shapeintegral0 = (
+            jsp.special.beta(1.0 / alpha_m, 1.0 + alpha_n) / alpha_m
+        )
+
+        # pressure function
+        pfunc = (
+            shapeintegral0
+            * (psib - psia)
+            * (
+                1.0
+                - jsp.special.betainc(
+                    1.0 / alpha_m,
+                    1.0 + alpha_n,
+                    jnp.clip(psi_norm, 0.0001, 0.9999) ** (1 / alpha_m),
+                )
+            )
+        )
+
+        # mask with core plasma
+        pfunc *= plasmadomain
+
+        # integrate over plasma
+        intp = jnp.sum(pfunc) * solver.dRdZ  # romb(romb(pfunc)) * dR * dZ
+
+        # find Lbeta0 scaling
+        LBeta0 = (
+            -betap * (mu0 / (8.0 * jnp.pi)) * Raxis * Ip**2 / intp
+        )
+
+        # integrate current density components
+        IR = (
+            jnp.sum(jtorshape * solver.R / Raxis) * solver.dRdZ
+        )  # romb(romb(jtorshape * R / self.Raxis)) * dR * dZ
+        I_R = (
+            jnp.sum(jtorshape * Raxis / solver.R) * solver.dRdZ
+        )  # romb(romb(jtorshape * self.Raxis / R)) * dR * dZ
+
+        # find L scaling parameter and scaled beta
+        L = Ip / I_R - LBeta0 * (IR / I_R - 1)
+        Beta0 = LBeta0 / L
+
+        # calculate final toroidal current density
+        Jtor = (
+            L
+            * (Beta0 * solver.R / Raxis + (1 - Beta0) * Raxis / solver.R)
+            * jtorshape
+        )
 
         return Jtor
 

@@ -374,3 +374,194 @@ def build_plasma_domain(R, Z, limiter, psi):
         mask=plasma_mask,
         limited=limited,
     )
+
+@jax.jit
+def _ray_endpoint(
+    r0,
+    z0,
+    theta,
+    Rmin,
+    Rmax,
+    Zmin,
+    Zmax,
+):
+    """
+    Intersection of a ray with the rectangular computational domain.
+    """
+
+    ct = jnp.cos(theta)
+    st = jnp.sin(theta)
+
+    huge = 1e30
+
+    tR = jnp.where(
+        jnp.abs(ct) > 1e-12,
+        jnp.where(
+            ct > 0.0,
+            (Rmax - r0) / ct,
+            (Rmin - r0) / ct,
+        ),
+        huge,
+    )
+
+    tZ = jnp.where(
+        jnp.abs(st) > 1e-12,
+        jnp.where(
+            st > 0.0,
+            (Zmax - z0) / st,
+            (Zmin - z0) / st,
+        ),
+        huge,
+    )
+
+    tmax = jnp.minimum(tR, tZ)
+
+    return (
+        r0 + tmax * ct,
+        z0 + tmax * st,
+    )
+
+
+@jax.jit
+def _bisection_crossing(
+    r0,
+    z0,
+    r1,
+    z1,
+    psi_b,
+    fpsi,
+    niter=25,
+):
+    """
+    Find psi(r,z)=psi_b along a ray using bisection.
+    """
+
+    def g(s):
+        r = r0 + s * (r1 - r0)
+        z = z0 + s * (z1 - z0)
+        return fpsi(r, z) - psi_b
+
+    def body(_, state):
+
+        slo, shi = state
+
+        smid = 0.5 * (slo + shi)
+
+        flo = g(slo)
+        fmid = g(smid)
+
+        same_sign = flo * fmid > 0.0
+
+        slo = jnp.where(same_sign, smid, slo)
+        shi = jnp.where(same_sign, shi, smid)
+
+        return (slo, shi)
+
+    slo, shi = lax.fori_loop(
+        0,
+        niter,
+        body,
+        (0.0, 1.0),
+    )
+
+    s = 0.5 * (slo + shi)
+
+    return (
+        r0 + s * (r1 - r0),
+        z0 + s * (z1 - z0),
+    )
+
+
+def find_separatrix(
+    R,
+    Z,
+    limiter,
+    psi,
+    ntheta=128,
+):
+    """
+    Calculate separatrix contour.
+
+    Parameters
+    ----------
+    R,Z : grid
+    psi : total flux
+    ntheta : number of poloidal angles
+
+    Returns
+    -------
+    [Rsep,Zsep] : (ntheta,2)
+    """
+
+    # ---------------------------------------------------------
+    # Plasma topology
+    # ---------------------------------------------------------
+
+    domain = build_plasma_domain(R, Z, limiter, psi)
+
+    psi_axis = domain.psi_axis
+    psi_b = domain.psi_boundary
+
+    r0,z0 = domain.opoint[:2]
+
+    # ---------------------------------------------------------
+    # Normalised flux gives better numerical conditioning
+    # ---------------------------------------------------------
+
+    psin = (psi - psi_axis) / (psi_b - psi_axis)
+
+    fpsi = ix.Interpolator2D(
+        R[:, 0],
+        Z[0, :],
+        psin,
+    )
+
+    # ---------------------------------------------------------
+    # Domain limits
+    # ---------------------------------------------------------
+
+    Rmin = R[0, 0]
+    Rmax = R[-1, 0]
+
+    Zmin = Z[0, 0]
+    Zmax = Z[0, -1]
+
+    # ---------------------------------------------------------
+    # Poloidal angles
+    # ---------------------------------------------------------
+
+    theta = jnp.linspace(
+        0.0,
+        2.0 * jnp.pi,
+        ntheta,
+        endpoint=False,
+    )
+
+    # ---------------------------------------------------------
+    # Solve one angle
+    # ---------------------------------------------------------
+
+    def solve_one(th):
+
+        r1, z1 = _ray_endpoint(
+            r0,
+            z0,
+            th,
+            Rmin,
+            Rmax,
+            Zmin,
+            Zmax,
+        )
+
+        return _bisection_crossing(
+            r0,
+            z0,
+            r1,
+            z1,
+            1.0,      # psin=1 separatrix
+            fpsi,
+        )
+
+    Rsep, Zsep = jax.vmap(solve_one)(theta)
+
+    return jnp.column_stack((Rsep, Zsep))

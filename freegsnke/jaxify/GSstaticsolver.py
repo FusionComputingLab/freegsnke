@@ -539,7 +539,9 @@ def _nksolve(solver,
     res0 = Ffunc(trial_plasma_psi)
     norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)
     rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
-    relative_change = 1.0 * rel_change
+    relative_change = rel_change
+    best_relative_change = rel_change
+    best_psi = trial_plasma_psi
     history_norm_rel_change = [norm_rel_change]
     starting_direction = res0
     log = []
@@ -573,10 +575,10 @@ def _nksolve(solver,
                     # update = -1.0 * res0
                     picard_flag = 1
             update = -1.0 * res0
-            Abasis = (trial_plasma_psi, None, None)
         else:
             log.append("-----")
             log.append("Newton-Krylov iteration: " + str(iter))
+            picard_flag = False
             update, Abasis = nk_solver.Arnoldi_iteration(x0=trial_plasma_psi, #trial_current expansion point
                                                 dx=starting_direction, #first vector for current basis
                                                 R0=res0, #circuit eq. residual at trial_current expansion point: Fresidual(trial_current)
@@ -589,43 +591,129 @@ def _nksolve(solver,
             log.append(
                     f"...number of Krylov vectors used =  {(Abasis[1].shape[1])}"
                 )
-        
+
+        # --------------------------------------------------------
+        # Trust-region style update limiting
+        # --------------------------------------------------------
         del_update = jnp.amax(update) - jnp.amin(update)
         if del_update / del_psi > max_rel_update_size:
             # Reduce the size of the update as found too large
             update *= jnp.abs(max_rel_update_size * del_psi / del_update)
             log.append("Update too large, resized.")
-        
-        check_resid = True
-        while (check_resid):
-            new_trial_plasma_psi = trial_plasma_psi + update
+
+        # --------------------------------------------------------
+        # Attempt update
+        # If critical points disappear, shrink step
+        # --------------------------------------------------------
+        check_nan_resid = True
+        reduce_for_nan = 0.75
+        while (check_nan_resid):
+            new_trial_plasma_psi = trial_plasma_psi + update*reduce_for_nan
             new_res0 = Ffunc(new_trial_plasma_psi)
             new_norm_rel_change = solver.relative_norm_residual(
                         new_res0, new_trial_plasma_psi
                     )
-            nan_resid = jnp.isnan(new_norm_rel_change)
-            norm_increase = (new_norm_rel_change > 1.2 * history_norm_rel_change[-1])
-            check_resid = jnp.logical_or(nan_resid,norm_increase)
-            if (check_resid):
-                log.append(
-                        "Update resizing triggered due to residual increase or NaN..."
+            new_rel_change, new_del_psi = solver.relative_del_residual(
+                        new_res0, new_trial_plasma_psi
                     )
-                update = update*0.75
+            check_nan_resid = jnp.isnan(new_norm_rel_change) & (reduce_for_nan>1e-2)
+            if (check_nan_resid):
+                log.append(
+                        "Update resizing triggered due to failure to find critical points..."
+                    )
+                reduce_for_nan = reduce_for_nan*0.75
 
-        trial_plasma_psi = new_trial_plasma_psi
-        res0 = new_res0
-        norm_rel_change = new_norm_rel_change
-        rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
-        starting_direction = res0
+        # --------------------------------------------------------
+        # Accept or reject update
+        # --------------------------------------------------------
+        if new_norm_rel_change < 1.2 * history_norm_rel_change[-1]:
+            # accept update
+            trial_plasma_psi = new_trial_plasma_psi
+
+            # Detect residual collinearity
+            # If residuals are nearly parallel,
+            # generate random direction to escape stagnation
+            residual_collinearity = jnp.sum(res0 * new_res0) / (
+                jnp.linalg.norm(res0) * jnp.linalg.norm(new_res0)
+            )
+            res0 = new_res0
+            starting_direction = res0
+            if (residual_collinearity > 0.9) and (picard_flag is False):
+                log.append(
+                    f"Residual collinearity: {residual_collinearity:.2e}"
+                        )
+                # Generate a random Krylov vector to continue the exploration
+                # This is arbitrary and can be improved
+                # rng = np.random.default_rng(seed=42)
+                # starting_direction = jnp.sin(
+                #     jnp.linspace(0, 2 * jnp.pi, nx) * 1.5 * rng.random()
+                # )[:, jnp.newaxis]
+                # starting_direction = (
+                #     starting_direction
+                #     * jnp.sin(
+                #         jnp.linspace(0, 2 * jnp.pi, ny)
+                #         * 1.5
+                #         * rng.random()
+                #     )[jnp.newaxis, :]
+                # )
+                # starting_direction = starting_direction.reshape(-1)
+                # starting_direction *= trial_plasma_psi
+
+            rel_change = new_rel_change
+            norm_rel_change = new_norm_rel_change
+            del_psi = new_del_psi
+
+        # Reject → reduce step
+        else:
+            reduce_by = 0.75
+            log.append(f"Increase in residual, update reduced by  {reduce_by:.2e}")
+            # log.append(reduce_by)
+            new_residual_flag = True
+            while new_residual_flag:
+                n_trial_plasma_psi = trial_plasma_psi + update * reduce_by
+                res0 = Ffunc(n_trial_plasma_psi)
+                new_residual_flag = ((~jnp.isfinite(res0)).any()) & (reduce_by>1e-2)
+                if (new_residual_flag):
+                    log.append("reduction!")
+                    reduce_by *= 0.75
+
+            starting_direction = res0
+            trial_plasma_psi = n_trial_plasma_psi
+            norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)
+            rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
+
+        # track best solution encountered
+        if rel_change < best_relative_change:
+            best_relative_change = rel_change
+            best_psi = trial_plasma_psi
+
         history_norm_rel_change.append(norm_rel_change)
-        log.append("...relative error ="+str(rel_change))
+        log.append(f"...relative error =  {rel_change:.2e}")
         log.append("-----")
+
         if verbose:
             for x in log:
                 print(x)
 
         log = []
+
         iter +=1
+
+    if best_relative_change < rel_change:
+        rel_change = best_relative_change
+        trial_plasma_psi = best_psi
+
+    # ------------------------------------------------------------
+    # Print output to user
+    # ------------------------------------------------------------
+    if rel_change > target_relative_tolerance:
+        print(
+            f"Forward static solve DID NOT CONVERGE. Tolerance {rel_change:.2e} (vs. requested {target_relative_tolerance:.2e}) reached in {int(iter)}/{int(max_solving_iterations)} iterations."
+            )
+    else:
+        print(
+            f"Forward static solve SUCCESS. Tolerance {rel_change:.2e} (vs. requested {target_relative_tolerance:.2e}) reached in {int(iter)}/{int(max_solving_iterations)} iterations."
+            )
 
     return trial_plasma_psi
 

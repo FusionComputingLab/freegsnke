@@ -12,6 +12,7 @@ class PlasmaDomain(NamedTuple):
     opoint: jax.Array
     xpoint: jax.Array
     limited: bool
+    valid: bool
 
 @jax.jit
 def find_critical_points(R, Z, psi):
@@ -129,54 +130,6 @@ def find_critical_points(R, Z, psi):
 
     return opoints, xpoints
 
-@jax.jit
-def mask(self, psi, opoint, xpoint):
-    """
-    Calculate the physical plasma domain 
-
-    Arguments:
-    ----------
-    psi: jax.Array of size (nx,ny)
-        Total Psi (plasma + metal)
-    oo: jax.Array of size (critsize,3)
-        O-Points in an array with static size
-        Each row has (R_o, Z_o, Psi_o)
-
-    xx: jax.Array of size (critsize,3)
-        O-Points in an array with static size
-        Each row has (R_x, Z_x, Psi_x)
-
-    Returns:
-    --------
-    mask: jax.Array of size (nx,ny)
-        Integer array defining 1 in plasma domain
-        and 0 outside plasma domain.
-    """
-
-    # mask=jnp.zeros(psi.shape)
-
-    # Ro, Zo, psio = opoint[0]
-    # Rx, Zx, psix = xpoint[0]
-
-    # # Normalise psi
-    # psin = (psi - psio) / (psix - psio)
-
-    # # Condition that 0 < psin < 1
-    # s1=(psin>=0)*(psin<=1)
-
-    # # Condition that (R-Rx)*(R0-Rx) + (Z-Zx)*(Z0-ZX) > 0
-    # m2=(self.R-Rx)*(Ro-Rx) + (self.Z-Zx)*(Zo-Zx)
-    # s2=(m2>0)
-
-    # m3=(self.R-xpoint[1,0])*(Ro-xpoint[1,0]) + (self.Z-xpoint[1,1])*(Zo-xpoint[1,1])
-    # s3=(m3>0)
-
-    # mask=s1*s2*s3
-
-    mask = full_mask.inside_mask(self.R, self.Z,
-                                psi, opoint, xpoint)
-
-    return mask
 
 def bitmask_region_growing(psin, seed_i, seed_j, threshold=1.0, max_iters=1000):
     nx, ny = psin.shape
@@ -256,6 +209,129 @@ def topology_mask(R, Z, psi, opoint, xpoint):
     return mask == 1
 
 @jax.jit
+def region_grow(allowed, seed_i, seed_j, max_iters=1000):
+    """
+    Connected-component flood fill within the boolean mask 'allowed'.
+    """
+
+    frontier = jnp.zeros_like(allowed, dtype=bool)
+    frontier = frontier.at[seed_i, seed_j].set(True)
+    frontier = frontier & allowed
+
+    visited = frontier
+
+    def cond_fn(state):
+        frontier, visited, it = state
+        return jnp.any(frontier) & (it < max_iters)
+
+    def body_fn(state):
+        frontier, visited, it = state
+
+        up = jnp.pad(frontier[:-1, :], ((1, 0), (0, 0)))
+        down = jnp.pad(frontier[1:, :], ((0, 1), (0, 0)))
+        left = jnp.pad(frontier[:, :-1], ((0, 0), (1, 0)))
+        right = jnp.pad(frontier[:, 1:], ((0, 0), (0, 1)))
+
+        nbrs = up | down | left | right
+
+        new_frontier = nbrs & allowed & (~visited)
+        visited = visited | new_frontier
+
+        return new_frontier, visited, it + 1
+
+    _, visited, _ = lax.while_loop(
+        cond_fn,
+        body_fn,
+        (frontier, visited, 0),
+    )
+
+    return visited
+
+
+@jax.jit
+def topology_mask1(R, Z, psi, opoint, xpoint):
+    """
+    Parameters
+    ----------
+    opoint : array (n_opoints, 3)
+    xpoint : array (n_xpoints, 3)
+
+    Returns
+    -------
+    bool[nx, ny]
+    """
+
+    nx, ny = psi.shape
+
+    Ro, Zo, psi_axis = opoint[0]
+    psi_bndry = xpoint[0, 2]
+
+    psin = (psi - psi_axis) / (psi_bndry - psi_axis)
+
+    # ----------------------------------------------------------
+    # Build blocked X-point neighbourhood mask
+    # ----------------------------------------------------------
+
+    rx = xpoint[:, 0]
+    zx = xpoint[:, 1]
+
+    ix = jnp.argmin(
+        jnp.abs(R[:, 0][:, None] - rx[None, :]),
+        axis=0,
+    )
+
+    jx = jnp.argmin(
+        jnp.abs(Z[0, :][None, :] - zx[:, None]),
+        axis=1,
+    )
+
+    offsets = jnp.array([-1, 0, 1])
+
+    di, dj = jnp.meshgrid(offsets, offsets, indexing="ij")
+    di = di.ravel()
+    dj = dj.ravel()
+
+    ii = jnp.clip(ix[:, None] + di[None, :], 0, nx - 1)
+    jj = jnp.clip(jx[:, None] + dj[None, :], 0, ny - 1)
+
+    blocked = jnp.zeros((nx, ny), dtype=bool)
+    blocked = blocked.at[ii, jj].set(True)
+
+    # ----------------------------------------------------------
+    # O-point seed
+    # ----------------------------------------------------------
+
+    rind = jnp.argmin(jnp.abs(R[:, 0] - Ro))
+    zind = jnp.argmin(jnp.abs(Z[0, :] - Zo))
+
+    # Original criterion:
+    # (psin < 1) and not inside X-point patch
+    allowed = (psin < 1.0) & (~blocked)
+
+    core_mask = region_grow(
+        allowed,
+        rind,
+        zind,
+        max_iters=nx + ny,
+    )
+
+    # ----------------------------------------------------------
+    # Restore X-point regions
+    # Equivalent to the final loop in original code
+    # ----------------------------------------------------------
+
+    final_mask = core_mask
+
+    patch_psin = psin[ii, jj]
+    patch_vals = core_mask[ii, jj]
+
+    restored = patch_vals & (patch_psin < 1.0)
+
+    final_mask = final_mask.at[ii, jj].set(restored)
+
+    return final_mask
+
+@jax.jit
 def geom_mask(R, Z, opoint, xpoint):
 
     Ro, Zo = opoint[0, :2]
@@ -321,58 +397,80 @@ def build_plasma_domain(R, Z, limiter, psi):
 
     opts, xpts = find_critical_points(R, Z, psi)
 
-    diverted_mask = core_mask_diverted(
-        R,
-        Z,
-        psi,
-        opts,
-        xpts
-    )
+    valid = opts[0,2] > -1e2
 
-    psib = xpts[0,2]
-
-    dmask_inside_limiter = (
-        diverted_mask *
-        limiter.mask_inside_limiter
-    )
-
-    psi_lim, limiter_mask = (
-        limiter.core_mask_limiter(
+    def _valid_branch(_):
+        
+        diverted_mask = core_mask_diverted(
             R,
             Z,
             psi,
-            psib,
-            dmask_inside_limiter,
-            limiter.limiter_mask_out,
+            opts,
+            xpts
         )
-    )
 
-    limited = (
-        jnp.sum(
-            limiter_mask *
+        psib = xpts[0,2]
+
+        dmask_inside_limiter = (
+            diverted_mask *
             limiter.mask_inside_limiter
-        ) > 0
-    )
+        )
 
-    plasma_mask = jnp.where(
-        limited,
-        limiter_mask,
-        dmask_inside_limiter,
-    )
+        psi_lim, limiter_mask, flag_limiter = (
+            limiter.core_mask_limiter(
+                R,
+                Z,
+                psi,
+                psib,
+                dmask_inside_limiter,
+            )
+        )
 
-    psi_boundary = jnp.where(
-        limited,
-        psi_lim,
-        psib,
-    )
+        limited = (
+            jnp.sum(
+                limiter_mask *
+                limiter.mask_inside_limiter
+            ) > 0
+        )
 
-    return PlasmaDomain(
-        opoint=opts[0],
-        xpoint=xpts[0],
-        psi_axis=opts[0,2],
-        psi_boundary=psi_boundary,
-        mask=plasma_mask,
-        limited=limited,
+        plasma_mask = jnp.where(
+            limited,
+            limiter_mask,
+            dmask_inside_limiter,
+        )
+
+        psi_boundary = jnp.where(
+            limited,
+            psi_lim,
+            psib,
+        )
+
+        return PlasmaDomain(
+            opoint=opts[0],
+            xpoint=xpts[0],
+            psi_axis=opts[0,2],
+            psi_boundary=psi_boundary,
+            mask=plasma_mask,
+            limited=flag_limiter,
+            valid=True,
+        )
+
+    def _invalid_branch(_):
+        return PlasmaDomain(
+            opoint=opts[0],
+            xpoint=xpts[0],
+            psi_axis=-jnp.inf,
+            psi_boundary=jnp.inf,
+            mask=jnp.zeros_like(psi),
+            limited=False,
+            valid=False,
+        )
+
+    return jax.lax.cond(
+        valid,
+        _valid_branch,
+        _invalid_branch,
+        operand=None,
     )
 
 @jax.jit

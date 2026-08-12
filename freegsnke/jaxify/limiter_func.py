@@ -434,9 +434,6 @@ class Limiter_handler(eqx.Module):
         psi,
         psi_bndry,
         core_mask,
-        limiter_mask_out,
-        #   limiter_mask_in,
-        #   linear_coeff=.5
     ):
         """Checks if plasma is in a limiter configuration rather than a diverted configuration.
         This is obtained by checking whether the core mask deriving from the assumption of a diverted configuration
@@ -485,11 +482,16 @@ class Limiter_handler(eqx.Module):
         offending_mask *= self.mask_limiter_cells
 
         nx,ny = psi.shape
+        has_offending = jnp.any(offending_mask)
+        masked_psi = jnp.where(offending_mask, psi, -jnp.inf)
 
+        # Find location of maximum psi on offending mask
         id_psi_max_out = jnp.unravel_index(
-            jnp.argmax(psi - (10**6) * (1 - offending_mask)), (nx, ny)
-        )
+            jnp.argmax(masked_psi), (nx, ny)
+            )
 
+        # Interpolate psi on limiter fine points
+        #  in cells around the max location
         r1d = R[:,0]
         z1d = Z[0,:]
         i0 = id_psi_max_out[0]
@@ -503,15 +505,17 @@ class Limiter_handler(eqx.Module):
         
         f_psi = ix.Interpolator2D(r1d,z1d,psi,extrap=0.0)
         interpolated_on_limiter = f_psi(fp1[idfp][:,0],fp1[idfp][:,1])
-        # interpolated_on_limiter = biliint(R,Z,psi,fp1[idfp].T)
+
         psi_on_limiter = jnp.amax(interpolated_on_limiter)
         psi_divert = psi_bndry
-        psi_bndry = jnp.maximum(psi_on_limiter, psi_divert)
-        limiter_mask = jnp.where(psi_on_limiter > psi_divert,
+        flag_limiter = has_offending & (psi_on_limiter > psi_divert)
+
+        psi_bndry = jnp.where(flag_limiter,psi_on_limiter, psi_divert)
+        limiter_mask = jnp.where(flag_limiter,
                                 (psi > psi_bndry)*core_mask, 
                                 core_mask)
 
-        return psi_bndry, limiter_mask
+        return psi_bndry, limiter_mask, flag_limiter
 
     def Iy_from_jtor(self, jtor):
         """Generates 1d vector of plasma current values at the grid points of the reduced plasma domain.

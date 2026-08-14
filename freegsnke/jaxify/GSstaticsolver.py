@@ -606,7 +606,7 @@ def _nksolve(solver,
         # If critical points disappear, shrink step
         # --------------------------------------------------------
         check_nan_resid = True
-        reduce_for_nan = 0.75
+        reduce_for_nan = 1.0
         while (check_nan_resid):
             new_trial_plasma_psi = trial_plasma_psi + update*reduce_for_nan
             new_res0 = Ffunc(new_trial_plasma_psi)
@@ -636,12 +636,28 @@ def _nksolve(solver,
             residual_collinearity = jnp.sum(res0 * new_res0) / (
                 jnp.linalg.norm(res0) * jnp.linalg.norm(new_res0)
             )
-            res0 = new_res0
-            starting_direction = res0
-            if (residual_collinearity > 0.9) and (picard_flag is False):
+            residual_reduction = (
+                        jnp.linalg.norm(new_res0)
+                        / jnp.linalg.norm(res0)
+                    )
+            # res0 = new_res0
+            # starting_direction = res0
+
+            if (
+                residual_collinearity > 0.98 and
+                residual_reduction > 0.8 and (picard_flag is False)
+            ):
                 log.append(
                     f"Residual collinearity: {residual_collinearity:.2e}"
                         )
+                starting_direction = (
+                    new_res0
+                    - jnp.dot(new_res0,res0)
+                    / jnp.dot(res0,res0)
+                    * res0
+                )
+                res0 = new_res0
+            # if (residual_collinearity > 0.9) and (picard_flag is False):
                 # Generate a random Krylov vector to continue the exploration
                 # This is arbitrary and can be improved
                 # rng = np.random.default_rng(seed=42)
@@ -658,25 +674,28 @@ def _nksolve(solver,
                 # )
                 # starting_direction = starting_direction.reshape(-1)
                 # starting_direction *= trial_plasma_psi
-
+            else:
+                res0 = new_res0
+                starting_direction = res0
             rel_change = new_rel_change
             norm_rel_change = new_norm_rel_change
             del_psi = new_del_psi
 
         # Reject → reduce step
         else:
-            reduce_by = 0.75
+            reduce_by = reduce_for_nan*0.75
             log.append(f"Increase in residual, update reduced by  {reduce_by:.2e}")
             # log.append(reduce_by)
             new_residual_flag = True
             while new_residual_flag:
                 n_trial_plasma_psi = trial_plasma_psi + update * reduce_by
-                res0 = Ffunc(n_trial_plasma_psi)
-                new_residual_flag = ((~jnp.isfinite(res0)).any()) & (reduce_by>1e-2)
+                new_res0 = Ffunc(n_trial_plasma_psi)
+                new_residual_flag = ((~jnp.isfinite(new_res0)).any()) & (reduce_by>1e-4)
                 if (new_residual_flag):
                     log.append("reduction!")
                     reduce_by *= 0.75
 
+            res0 = new_res0
             starting_direction = res0
             trial_plasma_psi = n_trial_plasma_psi
             norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)

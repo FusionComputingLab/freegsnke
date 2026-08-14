@@ -684,22 +684,43 @@ def _nksolve(solver,
         # Reject → reduce step
         else:
             reduce_by = reduce_for_nan*0.75
-            log.append(f"Increase in residual, update reduced by  {reduce_by:.2e}")
             # log.append(reduce_by)
             new_residual_flag = True
-            while new_residual_flag:
-                n_trial_plasma_psi = trial_plasma_psi + update * reduce_by
-                new_res0 = Ffunc(n_trial_plasma_psi)
-                new_residual_flag = ((~jnp.isfinite(new_res0)).any()) & (reduce_by>1e-4)
-                if (new_residual_flag):
-                    log.append("reduction!")
-                    reduce_by *= 0.75
+            while reduce_by > 1e-4:
+                log.append(f"Increase in residual, trying update reduced by  {reduce_by:.2e}")
+                new_trial_plasma_psi = trial_plasma_psi + update * reduce_by
+                new_res0 = Ffunc(new_trial_plasma_psi)
+                new_norm_rel_change = solver.relative_norm_residual(
+                        new_res0, new_trial_plasma_psi
+                    )
+                new_rel_change, new_del_psi = solver.relative_del_residual(
+                        new_res0, new_trial_plasma_psi
+                    )
+                if new_norm_rel_change < 1.2 * history_norm_rel_change[-1]:
+                    break
 
+                reduce_by *= 0.75
+
+            # If critical point failure, use damped Picard
+            reduce_picard = 0.2
+            while (jnp.isnan(new_norm_rel_change)):
+                log.append(f"Critical point failure, trying Picard update reduced by  {reduce_picard:.2e}")
+                update = -1.0*res0
+                new_trial_plasma_psi = trial_plasma_psi + update*reduce_picard
+                new_res0 = Ffunc(new_trial_plasma_psi)
+                new_norm_rel_change = solver.relative_norm_residual(
+                                    new_res0, new_trial_plasma_psi
+                                )
+                new_rel_change, new_del_psi = solver.relative_del_residual(
+                                    new_res0, new_trial_plasma_psi
+                                )
+                reduce_picard *= 0.75
+                
             res0 = new_res0
             starting_direction = res0
-            trial_plasma_psi = n_trial_plasma_psi
-            norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)
-            rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
+            trial_plasma_psi = new_trial_plasma_psi
+            norm_rel_change = new_norm_rel_change
+            rel_change, del_psi = new_rel_change, new_del_psi
 
         # track best solution encountered
         if rel_change < best_relative_change:

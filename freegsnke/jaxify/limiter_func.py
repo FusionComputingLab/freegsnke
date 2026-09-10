@@ -19,13 +19,13 @@ You should have received a copy of the GNU Lesser General Public License
 along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.   
 """
 
-import numpy as np
-import jax.numpy as jnp
 import equinox as eqx
-import jax
 import interpax as ix
-
+import jax
+import jax.numpy as jnp
+import numpy as np
 from matplotlib.path import Path
+
 
 class Limiter_handler(eqx.Module):
 
@@ -44,7 +44,6 @@ class Limiter_handler(eqx.Module):
     Rrange: tuple
     Zrange: tuple
     mask_inside_limiter_red: jax.Array
-    
 
     def __init__(self, eq, limiter):
         """Object to handle additional calculations due to the limiter.
@@ -139,7 +138,10 @@ class Limiter_handler(eqx.Module):
         self.mask_inside_limiter_red = self.reduce_rect_domain(self.mask_inside_limiter)
 
     def build_mask_inside_limiter(
-        self, eqR, eqZ, limiter,
+        self,
+        eqR,
+        eqZ,
+        limiter,
     ):
         """Uses the coordinates of points along the edge of the limiter region
         to generate the mask of contained domain points.
@@ -164,10 +166,8 @@ class Limiter_handler(eqx.Module):
         )
         path = Path(verts)
 
-        points = np.concatenate(
-            (eqR[:, :, np.newaxis], eqZ[:, :, np.newaxis]), axis=-1
-        )
-        nx,ny = eqR.shape
+        points = np.concatenate((eqR[:, :, np.newaxis], eqZ[:, :, np.newaxis]), axis=-1)
+        nx, ny = eqR.shape
 
         mask_inside_limiter = path.contains_points(points.reshape(-1, 2))
         mask_inside_limiter = mask_inside_limiter.reshape(nx, ny)
@@ -244,15 +244,11 @@ class Limiter_handler(eqx.Module):
         )
         dverts = verts[1:] - verts[:-1]
         idxR = (
-            np.sum(
-                np.tile(eqR_1D[np.newaxis], (len(verts), 1)) < verts[:, :1], axis=1
-            )
+            np.sum(np.tile(eqR_1D[np.newaxis], (len(verts), 1)) < verts[:, :1], axis=1)
             - 1
         )
         idxZ = (
-            np.sum(
-                np.tile(eqZ_1D[np.newaxis], (len(verts), 1)) < verts[:, 1:], axis=1
-            )
+            np.sum(np.tile(eqZ_1D[np.newaxis], (len(verts), 1)) < verts[:, 1:], axis=1)
             - 1
         )
 
@@ -336,9 +332,9 @@ class Limiter_handler(eqx.Module):
         ] = 1
         self.mask_limiter_cells = jnp.asarray(mask_limiter_cells.astype(bool))
 
-        self.limiter_mask_out = jnp.asarray(self.make_layer_mask(
-            np.logical_not(self.mask_inside_limiter), 1
-        ))
+        self.limiter_mask_out = jnp.asarray(
+            self.make_layer_mask(np.logical_not(self.mask_inside_limiter), 1)
+        )
         # self.offending_mask = np.zeros_like(eqR).astype(bool)
 
         fine_point_per_cell = {}
@@ -375,7 +371,6 @@ class Limiter_handler(eqx.Module):
     #     the refined points on the limiter boundary that fall in that grid cell, as assigned
     #     through the self.fine_point_per_cell objects.
 
-
     #     Parameters
     #     ----------
     #     id_R : int
@@ -409,7 +404,6 @@ class Limiter_handler(eqx.Module):
     #     grid cell outside the limiter (but in the diverted core) with the
     #     highest psi value (referred to as id_psi_max_out in self.core_mask_limiter)
 
-
     #     Parameters
     #     ----------
     #     id_R : int
@@ -441,9 +435,6 @@ class Limiter_handler(eqx.Module):
         psi,
         psi_bndry,
         core_mask,
-        limiter_mask_out,
-        #   limiter_mask_in,
-        #   linear_coeff=.5
     ):
         """Checks if plasma is in a limiter configuration rather than a diverted configuration.
         This is obtained by checking whether the core mask deriving from the assumption of a diverted configuration
@@ -491,34 +482,43 @@ class Limiter_handler(eqx.Module):
         offending_mask = offending_mask.at[:-1, :-1].set(offending_mask1)
         offending_mask *= self.mask_limiter_cells
 
-        nx,ny = psi.shape
+        nx, ny = psi.shape
+        has_offending = jnp.any(offending_mask)
+        masked_psi = jnp.where(offending_mask, psi, -jnp.inf)
 
-        id_psi_max_out = jnp.unravel_index(
-            jnp.argmax(psi - (10**6) * (1 - offending_mask)), (nx, ny)
-        )
+        # Find location of maximum psi on offending mask
+        id_psi_max_out = jnp.unravel_index(jnp.argmax(masked_psi), (nx, ny))
 
-        r1d = R[:,0]
-        z1d = Z[0,:]
+        # Interpolate psi on limiter fine points
+        #  in cells around the max location
+        r1d = R[:, 0]
+        z1d = Z[0, :]
         i0 = id_psi_max_out[0]
         i1 = id_psi_max_out[1]
-        rmin  = r1d[i0-1]
-        rmax =  r1d[i0+1]
-        zmin  = z1d[i1-1]
-        zmax = z1d[i1+1] 
-        fp1 = jnp.concatenate([jnp.array([[0.0,0.0]]),self.fine_point],axis=0)
-        idfp = jnp.where((fp1[:,0]>rmin) & (fp1[:,0]<rmax) & (fp1[:,1]<zmax) & (fp1[:,1]>zmin),size=20)
-        
-        f_psi = ix.Interpolator2D(r1d,z1d,psi,extrap=0.0)
-        interpolated_on_limiter = f_psi(fp1[idfp][:,0],fp1[idfp][:,1])
-        # interpolated_on_limiter = biliint(R,Z,psi,fp1[idfp].T)
+        rmin = r1d[i0 - 1]
+        rmax = r1d[i0 + 1]
+        zmin = z1d[i1 - 1]
+        zmax = z1d[i1 + 1]
+        fp1 = jnp.concatenate([jnp.array([[0.0, 0.0]]), self.fine_point], axis=0)
+        idfp = jnp.where(
+            (fp1[:, 0] > rmin)
+            & (fp1[:, 0] < rmax)
+            & (fp1[:, 1] < zmax)
+            & (fp1[:, 1] > zmin),
+            size=20,
+        )
+
+        f_psi = ix.Interpolator2D(r1d, z1d, psi, extrap=0.0)
+        interpolated_on_limiter = f_psi(fp1[idfp][:, 0], fp1[idfp][:, 1])
+
         psi_on_limiter = jnp.amax(interpolated_on_limiter)
         psi_divert = psi_bndry
-        psi_bndry = jnp.maximum(psi_on_limiter, psi_divert)
-        limiter_mask = jnp.where(psi_on_limiter > psi_divert,
-                                (psi > psi_bndry)*core_mask, 
-                                core_mask)
+        flag_limiter = has_offending & (psi_on_limiter > psi_divert)
 
-        return psi_bndry, limiter_mask
+        psi_bndry = jnp.where(flag_limiter, psi_on_limiter, psi_divert)
+        limiter_mask = jnp.where(flag_limiter, (psi > psi_bndry) * core_mask, core_mask)
+
+        return psi_bndry, limiter_mask, flag_limiter
 
     def Iy_from_jtor(self, jtor):
         """Generates 1d vector of plasma current values at the grid points of the reduced plasma domain.

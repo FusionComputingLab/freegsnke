@@ -1,7 +1,5 @@
-import os
-import sys
-import time
 from copy import deepcopy
+from pathlib import Path
 
 import freegs4e
 import matplotlib.pyplot as plt
@@ -13,6 +11,13 @@ from IPython.display import clear_output, display
 from matplotlib.widgets import Slider
 
 from freegsnke import build_machine
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TEST_DATA_DIR = Path(__file__).resolve().parent / "baselines"
+MACHINE_CONFIG_DIR = REPO_ROOT / "machine_configs" / "test"
+
+STATIC_CURRENT_BASELINE = TEST_DATA_DIR / "test_controlCurrents.npy"
+STATIC_PSI_BASELINE = TEST_DATA_DIR / "test_psi.npy"
 
 
 @pytest.fixture()
@@ -28,11 +33,11 @@ def create_machine():
 
     # build machine
     tokamak = build_machine.tokamak(
-        active_coils_path=f"./machine_configs/test/active_coils.pickle",
-        passive_coils_path=f"./machine_configs/test/passive_coils.pickle",
-        limiter_path=f"./machine_configs/test/limiter.pickle",
-        wall_path=f"./machine_configs/test/wall.pickle",
-        magnetic_probe_path=f"./machine_configs/test/magnetic_probes.pickle",
+        active_coils_path=str(MACHINE_CONFIG_DIR / "active_coils.pickle"),
+        passive_coils_path=str(MACHINE_CONFIG_DIR / "passive_coils.pickle"),
+        limiter_path=str(MACHINE_CONFIG_DIR / "limiter.pickle"),
+        wall_path=str(MACHINE_CONFIG_DIR / "wall.pickle"),
+        magnetic_probe_path=str(MACHINE_CONFIG_DIR / "magnetic_probes.pickle"),
     )
 
     # Creates equilibrium object and initializes it with
@@ -119,12 +124,12 @@ def create_test_files_static_solve(create_machine):
     eq.tokamak["Solenoid"].control = False
     eq.tokamak.set_coil_current("Solenoid", 15000)
 
-    controlCurrents = np.load("./freegsnke/tests/test_controlCurrents.npy")
+    controlCurrents = np.load(STATIC_CURRENT_BASELINE)
     eq.tokamak.setControlCurrents(controlCurrents)
 
     NK.forward_solve(eq, profiles, 1e-8)
 
-    test_psi = np.load("./freegsnke/tests/test_psi.npy")
+    test_psi = np.load(STATIC_PSI_BASELINE)
 
 
 def test_static_solve(create_machine):
@@ -160,13 +165,78 @@ def test_static_solve(create_machine):
     #     picard=False,
     # )
 
-    controlCurrents = np.load("./freegsnke/tests/test_controlCurrents.npy")
+    controlCurrents = np.load(STATIC_CURRENT_BASELINE)
     eq.tokamak.setControlCurrents(controlCurrents)
 
     NK.forward_solve(eq, profiles, 1e-8)
 
-    test_psi = np.load("./freegsnke/tests/test_psi.npy")
+    test_psi = np.load(STATIC_PSI_BASELINE)
 
     assert np.allclose(
         eq.psi(), test_psi, atol=(np.max(test_psi) - np.min(test_psi)) * 0.003
     ), "Psi map differs significantly from the test map"
+    assert np.allclose(
+        eq.psi_func(eq.R, eq.Z, grid=False), eq.plasma_psi
+    ), "Plasma-flux interpolator is stale after the solve"
+
+
+def test_second_order_static_solve(create_machine):
+    """The opt-in second-order GS operator produces a consistent equilibrium."""
+    eq, profiles, _ = create_machine
+
+    from freegsnke import GSstaticsolver
+
+    eq.tokamak.set_coil_current("P6", 0)
+    eq.tokamak["P6"].control = False
+    eq.tokamak["Solenoid"].control = False
+    eq.tokamak.set_coil_current("Solenoid", 15000)
+    eq.tokamak.setControlCurrents(np.load(STATIC_CURRENT_BASELINE))
+
+    solver = GSstaticsolver.NKGSsolver(eq, gs_operator_order=2)
+    solver.forward_solve(eq, profiles, 1e-8, suppress=True)
+
+    reference_psi = np.load(STATIC_PSI_BASELINE)
+    tolerance = np.ptp(reference_psi) * 0.003
+    assert solver.gs_operator_order == 2
+    assert np.allclose(eq.psi(), reference_psi, atol=tolerance)
+
+
+def test_static_solver_rejects_invalid_operator_order(create_machine):
+    """Only the two finite-difference operators supplied by FreeGS4E are valid."""
+    eq, _, _ = create_machine
+
+    from freegsnke import GSstaticsolver
+
+    with pytest.raises(ValueError, match="gs_operator_order"):
+        GSstaticsolver.NKGSsolver(eq, gs_operator_order=3)
+
+
+def test_limiter_reduced_boundary_green_is_exact(create_machine):
+    """Limiter reduction preserves the boundary flux for confined current."""
+    eq, _, _ = create_machine
+
+    from freegsnke import GSstaticsolver
+
+    solver = GSstaticsolver.NKGSsolver(eq)
+    boundary_indices = solver.bndry_indices
+    full_green = freegs4e.gradshafranov.Greens(
+        eq.R[np.newaxis, :, :],
+        eq.Z[np.newaxis, :, :],
+        eq.R[:, 0][boundary_indices[:, 0]][:, np.newaxis, np.newaxis],
+        eq.Z[0, :][boundary_indices[:, 1]][:, np.newaxis, np.newaxis],
+    )
+    full_green[
+        np.arange(len(boundary_indices)),
+        boundary_indices[:, 0],
+        boundary_indices[:, 1],
+    ] = 0.0
+    full_green *= solver.dRdZ
+
+    jtor = np.zeros_like(eq.R)
+    jtor[solver.plasma_source_mask] = np.random.default_rng(0).random(
+        np.count_nonzero(solver.plasma_source_mask)
+    )
+    expected = np.tensordot(full_green, jtor, axes=([1, 2], [0, 1]))
+    actual = solver._boundary_flux_from_jtor(jtor)
+
+    np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=1e-14)

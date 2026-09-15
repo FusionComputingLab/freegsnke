@@ -21,25 +21,26 @@ along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.
 
 import warnings
 from copy import deepcopy
-
-import matplotlib.pyplot as plt
-import jax
-import numpy as np
-import jax.numpy as jnp
-# from freegs4e import bilinear_interpolation
-# from freegs4e.gradshafranov import GreensBr, GreensdBrdz
-# from scipy.signal import convolve2d
+from timeit import default_timer as timer
 
 import equinox as eqx
 import interpax as ix
-from . import nk_solver
+import jax
+import jax.numpy as jnp
+import matplotlib.pyplot as plt
+import numpy as np
 
+from . import nk_solver
 from .circuit_eq_metal import metal_currents
 from .GSstaticsolver import NKGSsolver
+from .simplified_solve import simplified_solver_J1
+
 # from .linear_solve import linear_solver
 from .test_Myy import Myy_handler
-from .simplified_solve import simplified_solver_J1
-from timeit import default_timer as timer
+
+# from freegs4e import bilinear_interpolation
+# from freegs4e.gradshafranov import GreensBr, GreensdBrdz
+# from scipy.signal import convolve2d
 
 
 class nl_solver(eqx.Module):
@@ -81,7 +82,7 @@ class nl_solver(eqx.Module):
     vessel_modes_greens: jax.Array
     init_state: tuple
     # simplified_solver_J1: eqx.Module
-    
+
     def __init__(
         self,
         profiles,
@@ -213,8 +214,10 @@ class nl_solver(eqx.Module):
         # initial self.vessel_currents_vec values are taken from eq.tokamak
         # does not include plasma current
         eq_currents = eq.tokamak.getCurrents()
-        vessel_currents_vec = jnp.array([eq_currents[key] for key in eq_currents.keys()])    
-            
+        vessel_currents_vec = jnp.array(
+            [eq_currents[key] for key in eq_currents.keys()]
+        )
+
         init_psi = self.NK.solve(
             eq.psi(),
             profiles.init_params,
@@ -250,7 +253,7 @@ class nl_solver(eqx.Module):
 
         plasma_pts = jnp.concatenate(
             (
-                eq.R.reshape(-1)[:,jnp.newaxis],
+                eq.R.reshape(-1)[:, jnp.newaxis],
                 eq.Z.reshape(-1)[:, jnp.newaxis],
             ),
             axis=-1,
@@ -300,7 +303,7 @@ class nl_solver(eqx.Module):
                 # select modes based on ndIydI_no_GS up to fix_n_modes exactly
                 print(
                     f"      'fix_n_vessel_modes' option selected --> passive structure modes that couple most to the strongest passive structure mode are being selected.",
-                    f" ------------NOT IMPLEMENTED YET-------------------"
+                    f" ------------NOT IMPLEMENTED YET-------------------",
                 )
 
                 # if fix_n_vessel_modes > 0:
@@ -389,11 +392,17 @@ class nl_solver(eqx.Module):
         # )
         print("Setting initial state...")
 
-        init_currs = jnp.zeros(self.n_metal_modes+1)
-        init_currs = init_currs.at[0:self.n_metal_modes].set(self.evol_metal_curr.IvesseltoId(vessel_currents_vec))
-        init_currs = init_currs.at[-1].set(profiles.init_params[0]/self.plasma_norm_factor)
-        init_Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(profiles.init_params, init_psi))
-        
+        init_currs = jnp.zeros(self.n_metal_modes + 1)
+        init_currs = init_currs.at[0 : self.n_metal_modes].set(
+            self.evol_metal_curr.IvesseltoId(vessel_currents_vec)
+        )
+        init_currs = init_currs.at[-1].set(
+            profiles.init_params[0] / self.plasma_norm_factor
+        )
+        init_Iy = self.limiter_handler.Iy_from_jtor(
+            self.NK.jtor(profiles.init_params, init_psi)
+        )
+
         self.init_state = init_currs, init_psi, init_Iy
 
         # this is the number of independent normal mode currents being used
@@ -493,10 +502,8 @@ class nl_solver(eqx.Module):
         jProfilePars = (Ip, profilePars)
 
         # calculate vessel currents from normal modes and assign
-        vessel_currents_vec = self.evol_metal_curr.IdtoIvessel(
-            Id=currents_vec[:-1]
-        )
-        
+        vessel_currents_vec = self.evol_metal_curr.IdtoIvessel(Id=currents_vec[:-1])
+
         return vessel_currents_vec, jProfilePars
 
     def assign_currents_solve_GS(self, currents_vec, trial_psi, profilePars, rtol_NK):
@@ -519,8 +526,9 @@ class nl_solver(eqx.Module):
         - Solves the GS equation, updating `self.eq2.plasma_psi` and `self.profiles2.jtor`.
         """
         vessel_currents_vec, jProfilePars = self.assign_currents(
-                                currents_vec, profilePars)
-        
+            currents_vec, profilePars
+        )
+
         # print("Ip in GS solve:",jProfilePars[0])
         psi_new = self.NK.solve(
             trial_psi,
@@ -528,47 +536,46 @@ class nl_solver(eqx.Module):
             vessel_currents_vec,
             target_relative_tolerance=rtol_NK,
             verbose=False,
+            max_solving_iterations=30,
         )
         # nr,nz=psi_new.shape
 
         # ppsi_new = psi_new - jnp.dot(vessel_currents_vec,self.NK.coil_greens).reshape((nr,nz))
-        
+
         return psi_new, jProfilePars
 
     def calculate_Iy_GS(self, trial_psi, currents, profilePars):
 
         psi_new, jProfilePars = self.assign_currents_solve_GS(
-                        currents, trial_psi, profilePars, rtol_NK=1e-8
-                        )
+            currents,
+            trial_psi,
+            profilePars,
+            rtol_NK=1e-6,
+        )
 
-        Iy = self.limiter_handler.Iy_from_jtor(
-                    self.NK.jtor(jProfilePars, psi_new)
-                    )
+        Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, psi_new))
         hatIy = self.limiter_handler.normalize_sum(Iy)
 
         return Iy, hatIy
-    
+
     def calculate_hatIy(self, trial_currents, plasma_psi, profilePars):
 
-        nr,nz = self.eqR.shape
-        jCurr, jProfilePars = self.assign_currents(
-                                trial_currents, profilePars)
+        nr, nz = self.eqR.shape
+        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
         tpsi = jnp.dot(jCurr, self.NK.coil_green)
 
         hatIy = self.limiter_handler.hat_Iy_from_jtor(
-                    self.NK.jtor(jProfilePars, 
-                    (plasma_psi+tpsi).reshape((nr,nz))
-                    ))
+            self.NK.jtor(jProfilePars, (plasma_psi + tpsi).reshape((nr, nz)))
+        )
 
         return hatIy
 
     def build_linearization(self, init_psi, currents, profilePars):
 
-        Jmat, hatIy = jax.jacfwd(
-                self.calculate_Iy_GS,
-                argnums=(1,2),has_aux=True)(
-                    init_psi, currents, profilePars)
-        
+        Jmat, hatIy = jax.jacfwd(self.calculate_Iy_GS, argnums=(1, 2), has_aux=True)(
+            init_psi, currents, profilePars
+        )
+
         dIydI = Jmat[0]
         dIydtheta = Jmat[1]
 
@@ -702,82 +709,109 @@ class nl_solver(eqx.Module):
 
     @jax.jit
     def F_function_GS(self, trial_currents, trial_ppsi, profilePars):
-        jCurr, jProfilePars = self.assign_currents(
-                                trial_currents, profilePars)
-                       
-        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
+        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
+
+        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
 
         return self.NK.F_function(trial_ppsi, trial_tpsi, jProfilePars)
 
     @jax.jit
-    def F_function_curr(self, trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars):
-        
+    def F_function2_GS(self, trial_currents, trial_ppsi, profilePars):
+        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
+
+        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
+
+        return self.NK.F_function2(trial_ppsi, trial_tpsi, jProfilePars)
+
+    @jax.jit
+    def F_function_curr(
+        self, trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
+    ):
+
+        profilePars, var_resis = plasma_params
+
         Id = trial_currents[:-1]
         Ip = trial_currents[-1] * self.plasma_norm_factor
         currents_old, _, Iy_old = old_state
         Id_old = currents_old[:-1]
         timestep = self.dt_step
-        jCurr, profileParsIp = self.assign_currents(
-                                trial_currents, profilePars)
+        jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
 
         # Calculate hatIy from psi
-        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
-        nr,nz = old_state[1].shape
-        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr,nz))
+        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        nr, nz = old_state[1].shape
+        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr, nz))
         jtor = self.NK.jtor(profileParsIp, trial_psi)
         Iy = self.limiter_handler.Iy_from_jtor(jtor)
         hatIy = self.limiter_handler.normalize_sum(Iy)
 
-        Rp = jnp.sum(self.plasma_resistance_1d * hatIy * hatIy)
+        Rp = jnp.sum(self.plasma_resistance_1d * var_resis * hatIy * hatIy)
 
         Pm1Rm1 = self.evol_metal_curr.Pm1 @ jnp.diag(self.evol_metal_curr.Rm1)
 
         full_vec = jnp.zeros(Pm1Rm1.shape[1])
-        n_active_coils=active_voltage_vec.size
+        n_active_coils = active_voltage_vec.size
         full_vec = full_vec.at[:n_active_coils].set(active_voltage_vec)
 
         # Residual for circuit equations
-        resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old) 
-        resid1 += jnp.matmul(Pm1Rm1,self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old)
+        resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old)
+        resid1 += jnp.matmul(Pm1Rm1, self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old)
         resid1 += timestep * Id
         resid1 -= timestep * (Pm1Rm1 @ full_vec)
 
         # Residual for plasma current equation
-        resid2 = jnp.dot(hatIy, ( self.handleMyy(Iy - Iy_old) + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P) @ (Id - Id_old) ))/Rp
-        resid2 += timestep*Ip
+        resid2 = (
+            jnp.dot(
+                hatIy,
+                (
+                    self.handleMyy(Iy - Iy_old)
+                    + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P)
+                    @ (Id - Id_old)
+                ),
+            )
+            / Rp
+        )
+        resid2 += timestep * Ip
 
         resid = jnp.zeros_like(trial_currents)
         resid = resid.at[0:-1].set(resid1)
         resid = resid.at[-1].set(resid2)
 
         return resid, Iy
-    
-    @jax.jit
-    def F_function_curr_psi(self, trial_x, old_state, active_voltage_vec, profilePars):
 
-        nr,nz=old_state[1].shape
-        ipsi=nr*nz
+    @jax.jit
+    def F_function_curr_psi(
+        self, trial_x, old_state, active_voltage_vec, plasma_params
+    ):
+
+        profilePars, var_resis = plasma_params
+
+        nr, nz = old_state[1].shape
+        ipsi = nr * nz
         trial_currents = trial_x[ipsi:]
         trial_ppsi = trial_x[:ipsi]
-        
-        resid_psi = self.F_function_GS(trial_currents, trial_ppsi, profilePars)
 
-        resid_curr, _ = self.F_function_curr(trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars)
+        resid_psi = self.F_function2_GS(trial_currents, trial_ppsi, profilePars)
+
+        resid_curr, _ = self.F_function_curr(
+            trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
+        )
 
         resid = jnp.concatenate([resid_psi, resid_curr])
 
         return resid
-    
-    @jax.jit
-    def F_function_curr_it(self, trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars):
 
-        jCurr, profileParsIp = self.assign_currents(
-                                trial_currents, profilePars)
+    @jax.jit
+    def F_function_curr_it(
+        self, trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars
+    ):
+
+        jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
 
         # Calculate hatIy from psi
-        trial_tpsi = jnp.dot(jCurr,self.NK.coil_green)
-        nr,nz = old_state[1].shape
-        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr,nz))
+        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        nr, nz = old_state[1].shape
+        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr, nz))
         jtor = self.NK.jtor(profileParsIp, trial_psi)
         Iy = self.limiter_handler.Iy_from_jtor(jtor)
         hatIy = self.limiter_handler.normalize_sum(Iy)
@@ -786,19 +820,21 @@ class nl_solver(eqx.Module):
         hatIy0 = self.limiter_handler.normalize_sum(Iy0)
         Myy_hatIy_left = self.handleMyy(hatIy)
         iterated_currs = self.simplified_solver_J1.stepper(
-                    It=old_state[0],
-                    hatIy_left=hatIy,
-                    hatIy_0=hatIy0,
-                    hatIy_1=hatIy,
-                    active_voltage_vec=active_voltage_vec,
-                    Myy_hatIy_left=Myy_hatIy_left,
-                            )
-                
+            It=old_state[0],
+            hatIy_left=hatIy,
+            hatIy_0=hatIy0,
+            hatIy_1=hatIy,
+            active_voltage_vec=active_voltage_vec,
+            Myy_hatIy_left=Myy_hatIy_left,
+        )
+
         current_res = iterated_currs - trial_currents
 
         return current_res, Iy
 
-    def F_function_curr_GS(self, trial_currents, old_state, active_voltage_vec, profilePars):
+    def F_function_curr_GS(
+        self, trial_currents, old_state, active_voltage_vec, plasma_params, rtol_GS
+    ):
         """Full non-linear system of circuit eqs written as root problem
         in the vector of current values at time t+dt.
         Note that, differently from self.F_function_curr, here the plasma flux
@@ -821,41 +857,47 @@ class nl_solver(eqx.Module):
         np.array
             Residual for circuit eq and plasma current eq
         """
-        
+        profilePars, var_resis = plasma_params
+
         # Get new GS solution corresponding to trial currents
         jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
         tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        psi = self.NK.solve(old_state[1],
-                            jProfilePars,
-                            jCurr,
-                            target_relative_tolerance=1e-8,
-                            verbose=False,
-                            )
-        trial_ppsi = psi.reshape(-1)-tpsi
-        
-        resid, Iy = self.F_function_curr(trial_currents, trial_ppsi, old_state, active_voltage_vec, profilePars)
+        psi = self.NK.solve(
+            old_state[1],
+            jProfilePars,
+            jCurr,
+            target_relative_tolerance=rtol_GS,
+            verbose=False,
+            max_solving_iterations=10,
+        )
+        trial_ppsi = psi.reshape(-1) - tpsi
+
+        resid, Iy = self.F_function_curr(
+            trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
+        )
 
         new_state = (trial_currents, psi, Iy)
 
         return resid, new_state
-    
+
     @jax.jit
-    def Jac_function_curr_GS(self, trial_state, old_state, voltage_vec, profilePars):
+    def Jac_function_curr_GS(self, trial_state, old_state, voltage_vec, plasma_params):
+
+        profilePars, var_resis = plasma_params
 
         curr = trial_state[0]
         psi = trial_state[1]
         jCurr, _ = self.assign_currents(curr, profilePars)
         ppsi = psi.reshape(-1) - jnp.dot(jCurr, self.NK.coil_green)
-        
+
         # 3. Jacobians w.r.t. curr and ppsi
-        Jacs, _ = jax.jacrev(
-            self.F_function_curr,
-            argnums=(0, 1),
-            has_aux=True
-        )(curr, ppsi, old_state, voltage_vec, profilePars)
+        Jacs, _ = jax.jacrev(self.F_function_curr, argnums=(0, 1), has_aux=True)(
+            curr, ppsi, old_state, voltage_vec, plasma_params
+        )
         J22, J21 = Jacs
 
         _, vjp_gs = jax.vjp(lambda p: self.F_function_GS(curr, p, profilePars), ppsi)
+
         # Solve for Lambda: This is the 'linear solve' step on the grid
         # We solve (dG/dpsi)^T * lambda = J21 for each circuit equation
         # def solve_adjoint(j21_row):
@@ -864,9 +906,11 @@ class nl_solver(eqx.Module):
         def op_vjp_gs(b_flat):
             out_flat = vjp_gs(b_flat)[0]
             return out_flat
-        
+
         def solve_with_gmres(b):
-            return jax.scipy.sparse.linalg.gmres(op_vjp_gs,b,x0=b,restart=10,solve_method='incremental',atol=1e-6)[0]
+            return jax.scipy.sparse.linalg.gmres(
+                op_vjp_gs, b, x0=b, restart=10, solve_method="incremental", atol=1e-6
+            )[0]
 
         lambdas = jax.vmap(solve_with_gmres)(J21)
 
@@ -878,7 +922,7 @@ class nl_solver(eqx.Module):
         # Stack rows to get (n_curr, n_curr)
         Jpert = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
 
-        return J22 - Jpert   
+        return J22 - Jpert
 
     # def F_function_psi(self, trial_plasma_psi, active_voltage_vec, rtol_NK):
     #     """
@@ -1077,127 +1121,257 @@ class nl_solver(eqx.Module):
     #             self.set_solvers()
     #             print(self.evol_metal_curr.coil_resist)
 
+    # def nlstepper(
+    #     self,
+    #     active_voltage_vec,
+    #     trial_state,
+    #     old_state,
+    #     profile_parameters,
+    #     Jac = None,
+    #     method='broyden',
+    #     tol_curr=1e-3,
+    #     tol_GS=1e-8,
+    #     max_solving_iterations=20,
+    #     verbose=1,
+    # ):
+
+    #     trial_curr, trial_psi, _ = trial_state
+    #     iterations = 0
+
+    #     # --- Initial residual (common to both methods) ---
+    #     resid, state_after_resid = self.F_function_curr_GS(
+    #         trial_curr, old_state, active_voltage_vec, profile_parameters, tol_GS,
+    #     )
+    #     err = jnp.linalg.norm(resid)
+
+    #     if verbose:
+    #         print(f"Initial residual = {err:.3e}")
+
+    #     # --- Both methods require initial Jacobian ---
+    #     # Reinitialise Jac is step is too large
+    #     if ((Jac is None) or (err>1.5e3)):
+    #         Jac = self.Jac_function_curr_GS(trial_state,old_state,active_voltage_vec,profile_parameters)
+
+    #     # -------------------------
+    #     #     MAIN ITERATION
+    #     # -------------------------
+    #     while (err > tol_curr) and (iterations < max_solving_iterations):
+
+    #         # Solve J * delta = -residual
+    #         direction = jnp.linalg.solve(Jac, -resid)
+
+    #                     # 2. Backtracking line search to prevent pushing inner static solve out of bounds
+    #         alpha = 1.0
+    #         min_alpha = 1e-3
+    #         step_accepted = False
+
+    #         while alpha >= min_alpha:
+    #             candidate_curr = trial_curr + alpha * direction
+
+    #             # Evaluate function at candidate step
+    #             candidate_resid, candidate_state = self.F_function_curr_GS(
+    #                 candidate_curr, old_state, active_voltage_vec, profile_parameters, tol_GS,
+    #             )
+    #             candidate_err = float(jnp.linalg.norm(candidate_resid))
+
+    #             # Accept step if residual is valid and doesn't explode
+    #             if jnp.all(jnp.isfinite(candidate_resid)) and (candidate_err < 10.0 * err):
+    #                 step_accepted = True
+    #                 break
+
+    #             alpha *= 0.5  # Reduce step size
+
+    #         # 3. Fallback recovery if step fails, residual spikes, or returns NaN
+    #         if not step_accepted or jnp.isnan(candidate_err):
+    #             if verbose:
+    #                 print(f"\n[Warning] Step rejected at iteration {iterations+1}. Recomputing exact Jacobian...")
+
+    #             # Recompute exact Jacobian
+    #             Jac = self.Jac_function_curr_GS(state_after_resid, old_state, active_voltage_vec, profile_parameters)
+    #             direction = jnp.linalg.solve(Jac, -resid)
+
+    #             # Try a conservative damped step
+    #             candidate_curr = trial_curr + 0.01 * direction
+    #             candidate_resid, candidate_state = self.F_function_curr_GS(
+    #                 candidate_curr, old_state, active_voltage_vec, profile_parameters, tol_GS
+    #             )
+    #             candidate_err = float(jnp.linalg.norm(candidate_resid))
+
+    #         if method == "vjp":
+    #             # ==============================================
+    #             #        FULL NEWTON VIA ADJOINT VJP
+    #             # ==============================================
+    #             Jac = self.Jac_function_curr_GS(new_state,old_state,active_voltage_vec,profile_parameters)
+
+    #         elif method == "broyden":
+    #             # ==============================================
+    #             #           QUASI-NEWTON BROYDEN
+    #             # =============================================
+
+    #             # Rank-1 update
+    #             s = new_curr - trial_curr
+    #             y = new_resid - resid
+    #             denom = jnp.dot(s, s)
+
+    #             if denom == 0.0:
+    #                 raise RuntimeError("Zero denominator in Broyden update.")
+
+    #             Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
+
+    #         # Update state
+    #         trial_curr = new_curr
+    #         resid = new_resid
+    #         state_after_resid = new_state
+
+    #         # --- Update residual norm ---
+    #         err = jnp.linalg.norm(resid)
+    #         iterations += 1
+    #         if verbose:
+    #             print(f"\nIteration {iterations}, residual {err:.3e} using method={method}")
+
+    #     # Final state:
+    #     return state_after_resid, Jac
+
     def nlstepper(
         self,
         active_voltage_vec,
         trial_state,
         old_state,
         profile_parameters,
-        Jac = None,
-        method='broyden',
+        Jac=None,
+        method="broyden",
         tol_curr=1e-3,
-        tol_NK_GS=1e-8,
+        tol_GS=1e-4,
         max_solving_iterations=20,
         verbose=1,
     ):
-        """
-        Advance the system by one timestep using a nonlinear Newton-Krylov (NK) stepper.
-
-        If ``linear_only=True``, only the linearised dynamic problem is advanced.
-        Otherwise, a full nonlinear solution is sought using an iterative NK-based algorithm.
-        On convergence, the timestep is advanced by ``self.dt_step`` and the updated
-        currents, equilibrium, and profile objects are assigned to ``self.currents_vec``,
-        ``self.eq1``, and ``self.profiles1``.
-
-        Algorithm overview
-        ------------------
-        The solver proceeds as follows:
-
-        1. Solve the linearised problem to obtain an initial guess for the currents and
-        solve the associated static Grad–Shafranov (GS) problem, yielding
-        ``trial_plasma_psi`` and ``trial_currents`` (including ``tokamak_psi``).
-        2. If the pair [``trial_plasma_psi``, ``tokamak_psi``] fails the GS tolerance check,
-        update ``trial_plasma_psi`` toward the GS solution.
-        3. At fixed currents, update ``trial_plasma_psi`` via NK iterations on the
-        root problem in plasma flux.
-        4. At fixed plasma flux, update currents via NK iterations on the root problem
-        in currents.
-        5. If either the current residuals or the GS tolerance check fail, return to step 2.
-        6. On convergence, record the solution into ``self.currents_vec``, ``self.eq1``,
-        and ``self.profiles1``.
-
-        Parameters
-        ----------
-        active_voltage_vec : np.ndarray
-            Vector of applied voltages on the active coils between ``t`` and ``t+dt``.
-        profiles_parameters : dict or None, optional
-            If None, profile parameters remain unchanged. Otherwise, dictionary specifying
-            updated parameters for the profiles object. See ``get_profiles_values`` for
-            dictionary structure. This enables time-dependent profile parameters.
-
-        Notes
-        -----
-
-        Raises
-        ------
-        RuntimeError
-            If the nonlinear solve does not converge within ``max_solving_iterations``.
-        """
-
         trial_curr, trial_psi, _ = trial_state
         iterations = 0
 
-        # --- Initial residual (common to both methods) ---
+        # Initial residual evaluation
         resid, state_after_resid = self.F_function_curr_GS(
-            trial_curr, old_state, active_voltage_vec, profile_parameters
+            trial_curr,
+            old_state,
+            active_voltage_vec,
+            profile_parameters,
+            tol_GS,
         )
-        err = jnp.linalg.norm(resid)
-    
+        err = float(jnp.linalg.norm(resid))
+
         if verbose:
             print(f"Initial residual = {err:.3e}")
 
-        # --- Both methods require initial Jacobian ---
-        if Jac is None:
-            Jac = self.Jac_function_curr_GS(trial_state,old_state,active_voltage_vec,profile_parameters)
-
-        # -------------------------
-        #     MAIN ITERATION
-        # -------------------------
-        while (err > tol_curr) and (iterations < max_solving_iterations):
-
-            # Solve J * delta = -residual
-            delta = jnp.linalg.solve(Jac, -resid)
-            new_curr = trial_curr + delta
-
-            # New residual using GS evaluation
-            new_resid, new_state = self.F_function_curr_GS(
-                new_curr, old_state, active_voltage_vec, profile_parameters
+        # Compute exact Jacobian initially or if initial residual is very high
+        if (Jac is None) or (err > 2.5e3):
+            Jac = self.Jac_function_curr_GS(
+                trial_state, old_state, active_voltage_vec, profile_parameters
             )
 
+        while (err > tol_curr) and (iterations < max_solving_iterations):
+            # 1. Direct solve: J * direction = -resid
+            try:
+                direction = jnp.linalg.solve(Jac, -resid)
+            except Exception:
+                # Fallback if Jac becomes singular
+                if verbose:
+                    print(
+                        "\n[Warning] Jacobian solve failed. Recomputing exact Jacobian..."
+                    )
+                Jac = self.Jac_function_curr_GS(
+                    state_after_resid, old_state, active_voltage_vec, profile_parameters
+                )
+                direction = jnp.linalg.solve(Jac, -resid)
+
+            # 2. Backtracking line search to prevent pushing inner static solve out of bounds
+            alpha = 1.0
+            min_alpha = 1e-3
+            step_accepted = False
+
+            while alpha >= min_alpha:
+                candidate_curr = trial_curr + alpha * direction
+
+                # Evaluate function at candidate step
+                candidate_resid, candidate_state = self.F_function_curr_GS(
+                    candidate_curr,
+                    old_state,
+                    active_voltage_vec,
+                    profile_parameters,
+                    tol_GS,
+                )
+                candidate_err = float(jnp.linalg.norm(candidate_resid))
+
+                # Accept step if residual is valid and doesn't explode
+                if jnp.all(jnp.isfinite(candidate_resid)) and (
+                    candidate_err < 10.0 * err
+                ):
+                    step_accepted = True
+                    break
+
+                alpha *= 0.5  # Reduce step size
+
+            # 3. Fallback recovery if step fails, residual spikes, or returns NaN
+            if not step_accepted or jnp.isnan(candidate_err):
+                if verbose:
+                    print(
+                        f"\n[Warning] Step rejected at iteration {iterations+1}. Recomputing exact Jacobian..."
+                    )
+
+                # Recompute exact Jacobian
+                Jac = self.Jac_function_curr_GS(
+                    state_after_resid, old_state, active_voltage_vec, profile_parameters
+                )
+                direction = jnp.linalg.solve(Jac, -resid)
+
+                # Try a conservative damped step
+                candidate_curr = trial_curr + 0.1 * direction
+                candidate_resid, candidate_state = self.F_function_curr_GS(
+                    candidate_curr,
+                    old_state,
+                    active_voltage_vec,
+                    profile_parameters,
+                    tol_GS,
+                )
+                candidate_err = float(jnp.linalg.norm(candidate_resid))
+
+            # 4. Update Jacobian Matrix
             if method == "vjp":
-                # ==============================================
-                #        FULL NEWTON VIA ADJOINT VJP
-                # ==============================================
-                Jac = self.Jac_function_curr_GS(new_state,old_state,active_voltage_vec,profile_parameters)
+                # Recompute full exact Jacobian via VJP / AD
+                Jac = self.Jac_function_curr_GS(
+                    candidate_state, old_state, active_voltage_vec, profile_parameters
+                )
 
             elif method == "broyden":
-                # ==============================================
-                #           QUASI-NEWTON BROYDEN
-                # =============================================
-
-                # Rank-1 update
-                s = new_curr - trial_curr
-                y = new_resid - resid
+                # Standard Direct Broyden (Rank-1 update to Jacobian matrix B)
+                s = candidate_curr - trial_curr
+                y = candidate_resid - resid
                 denom = jnp.dot(s, s)
 
-                if denom == 0.0:
-                    raise RuntimeError("Zero denominator in Broyden update.")
+                # Update Jacobian matrix if step energy is non-zero
+                if denom > 1e-12:
+                    Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
+                else:
+                    # Refresh exact Jacobian if step magnitude is too small
+                    Jac = self.Jac_function_curr_GS(
+                        candidate_state,
+                        old_state,
+                        active_voltage_vec,
+                        profile_parameters,
+                        tol_GS,
+                    )
 
-                Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
-
-            # Update state
-            trial_curr = new_curr
-            resid = new_resid
-            state_after_resid = new_state
-            
-            # --- Update residual norm ---
-            err = jnp.linalg.norm(resid)
+            # Advance state variables
+            trial_curr = candidate_curr
+            resid = candidate_resid
+            state_after_resid = candidate_state
+            err = candidate_err
             iterations += 1
-            if verbose:
-                print(f"\nIteration {iterations}, residual {err:.3e} using method={method}")
 
-        # Final state:
-        return state_after_resid, Jac      
+            if verbose:
+                print(
+                    f"Iteration {iterations}, residual {err:.3e} (alpha={alpha:.3f}) using method={method}"
+                )
+
+        return state_after_resid, Jac
 
     # def unstable_mode_deformations(self, starting_dI=50, rtol_NK=1e-7, target_dIy=2e-3):
     #     """

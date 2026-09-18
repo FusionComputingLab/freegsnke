@@ -21,9 +21,10 @@ You should have received a copy of the GNU Lesser General Public License
 along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.   
 """
 
-import jax.numpy as jnp
 import equinox as eqx
 import jax
+import jax.numpy as jnp
+
 
 class simplified_solver_J1(eqx.Module):
     """Takes the full system of circuit equations (discretised in time and over the reduced plasma domain)
@@ -37,7 +38,7 @@ class simplified_solver_J1(eqx.Module):
     plasma_norm_factor: float
     plasma_resistance_1d: jax.Array
     Lambdam1: jax.Array
-    n_independent_vars: int
+    n_independent_vars: int = eqx.field(static=True)
     Pm1Rm1: jax.Array
     Pm1Rm1Mey: jax.Array
     MyeP: jax.Array
@@ -103,7 +104,13 @@ class simplified_solver_J1(eqx.Module):
         self.Rmatrix = jnp.eye(self.n_independent_vars + 1)
 
     def prepare_solver(
-        self, hatIy_left, hatIy_0, hatIy_1, active_voltage_vec, Myy_hatIy_left
+        self,
+        var_resis,
+        hatIy_left,
+        hatIy_0,
+        hatIy_1,
+        active_voltage_vec,
+        Myy_hatIy_left,
     ):
         """Computes the actual matrices that are needed in the ODE for the extensive currents
          and that must be passed to the implicit-Euler solver.
@@ -125,13 +132,13 @@ class simplified_solver_J1(eqx.Module):
             This is provided by Myy_handler
         """
 
-        Rp = jnp.sum(self.plasma_resistance_1d * hatIy_left * hatIy_1)
+        Rp = jnp.sum(self.plasma_resistance_1d * var_resis * hatIy_left * hatIy_1)
         Mmatrix = jnp.eye(self.n_independent_vars + 1)
-        Mmatrix = Mmatrix.at[:-1,:-1].set(self.Lambdam1)
+        Mmatrix = Mmatrix.at[:-1, :-1].set(self.Lambdam1)
         Lmatrix = Mmatrix
-        Mmatrix = Mmatrix.at[-1, :-1].set(jnp.dot(self.MyeP, hatIy_left) / (
-            Rp * self.plasma_norm_factor
-        ) )
+        Mmatrix = Mmatrix.at[-1, :-1].set(
+            jnp.dot(self.MyeP, hatIy_left) / (Rp * self.plasma_norm_factor)
+        )
         Lmatrix = Lmatrix.at[-1, :-1].set(Mmatrix[-1, :-1])
 
         simplified_mutual = self.Pm1Rm1Mey * self.plasma_norm_factor
@@ -144,13 +151,13 @@ class simplified_solver_J1(eqx.Module):
         Mmatrix = Mmatrix.at[-1, -1].set(simplified_self_1)
         Lmatrix = Lmatrix.at[-1, -1].set(simplified_self_0)
 
-
         # self.solver.set_Lmatrix(self.Lmatrix)
         # self.solver.set_Mmatrix(self.Mmatrix)
         # recalculate the inverse operator
         # self.solver.calc_inverse_operator()
-
-        empty_U = active_voltage_vec
+        n_active_coils = active_voltage_vec.shape[0]
+        empty_U = jnp.zeros(self.Pm1Rm1.shape[1])
+        empty_U = empty_U.at[:n_active_coils].set(active_voltage_vec)
         forcing = jnp.zeros(self.n_independent_vars + 1)
         forcing = forcing.at[:-1].set(jnp.dot(self.Pm1Rm1, empty_U))
 
@@ -158,7 +165,14 @@ class simplified_solver_J1(eqx.Module):
 
     @jax.jit
     def stepper(
-        self, It, hatIy_left, hatIy_0, hatIy_1, active_voltage_vec, Myy_hatIy_left
+        self,
+        var_resis,
+        It,
+        hatIy_left,
+        hatIy_0,
+        hatIy_1,
+        active_voltage_vec,
+        Myy_hatIy_left,
     ):
         """Computes and returns the set of extensive currents at time t+dt
 
@@ -188,9 +202,9 @@ class simplified_solver_J1(eqx.Module):
             currents (active coils, vessel eigenmodes, total plasma current) at time t+dt
         """
         Mmat, Lmat, forcing = self.prepare_solver(
-            hatIy_left, hatIy_0, hatIy_1, active_voltage_vec, Myy_hatIy_left
+            var_resis, hatIy_left, hatIy_0, hatIy_1, active_voltage_vec, Myy_hatIy_left
         )
-        invOp = jnp.linalg.inv(Mmat + self.full_timestep*self.Rmatrix)
-        Itpdt = jnp.dot(invOp, self.full_timestep*forcing + jnp.dot(Lmat, It))
+        invOp = jnp.linalg.inv(Mmat + self.full_timestep * self.Rmatrix)
+        Itpdt = jnp.dot(invOp, self.full_timestep * forcing + jnp.dot(Lmat, It))
 
         return Itpdt

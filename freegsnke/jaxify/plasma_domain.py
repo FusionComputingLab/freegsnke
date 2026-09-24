@@ -1,8 +1,10 @@
 from typing import NamedTuple
+
+import interpax as ix
 import jax
 import jax.lax as lax
 import jax.numpy as jnp
-import interpax as ix
+
 
 # Plasma domain data structure
 class PlasmaDomain(NamedTuple):
@@ -14,10 +16,11 @@ class PlasmaDomain(NamedTuple):
     limited: bool
     valid: bool
 
+
 @jax.jit
 def find_critical_points(R, Z, psi):
     """
-    Calculate the critical (O-,X-) points 
+    Calculate the critical (O-,X-) points
 
     Arguments:
     ----------
@@ -34,99 +37,127 @@ def find_critical_points(R, Z, psi):
 
     critsize is needed to ensure that the output
     of the function is always the same size so that
-    JAX can trace the function. This means that not 
+    JAX can trace the function. This means that not
     all the values in the array are physical, and
     we only use the top few as needed.
     """
 
     dR = R[1, 0] - R[0, 0]
     dZ = Z[0, 1] - Z[0, 0]
-    r1d = R[:,0]
-    z1d = Z[0,:]
-    f_psi = ix.Interpolator2D(r1d,z1d,psi)
+    r1d = R[:, 0]
+    z1d = Z[0, :]
+    f_psi = ix.Interpolator2D(r1d, z1d, psi, method="linear")
 
-    Bp2=jnp.zeros_like(psi)
-    psiR=Bp2.copy()
-    psiZ=Bp2.copy()
-    psiR=psiR.at[1:-1,1:-1].set(0.5*(psi[2:,1:-1]-psi[:-2,1:-1])/dR)
-    psiZ=psiZ.at[1:-1,1:-1].set(0.5*(psi[1:-1,2:]-psi[1:-1,:-2])/dZ)
+    Bp2 = jnp.zeros_like(psi)
+    psiR = Bp2.copy()
+    psiZ = Bp2.copy()
+    psiR = psiR.at[1:-1, 1:-1].set(0.5 * (psi[2:, 1:-1] - psi[:-2, 1:-1]) / dR)
+    psiZ = psiZ.at[1:-1, 1:-1].set(0.5 * (psi[1:-1, 2:] - psi[1:-1, :-2]) / dZ)
 
-    Bp2=Bp2.at[:,:].set((psiR**2 + psiZ**2))
+    Bp2 = Bp2.at[:, :].set((psiR**2 + psiZ**2))
 
     nx, ny = Bp2.shape
     # start off by finding coarse values of Bp2 closest to 0.0 as in Ben Dudsons's routine
-    A=Bp2
-    A2=jnp.zeros_like(A)
+    A = Bp2
+    A2 = jnp.zeros_like(A)
 
-    A2=A2.at[1:-1,1:-1].set(jnp.where(
-        (A[1:-1,1:-1]<A[:-2,1:-1]) &
-        (A[1:-1,1:-1]<A[2:,1:-1]) &
-        (A[1:-1,1:-1]<A[1:-1:,:-2]) &
-        (A[1:-1,1:-1]<A[1:-1:,2:]) &
-        (A[1:-1,1:-1]<A[2:,2:]) &
-        (A[1:-1,1:-1]<A[2:,:-2]) &
-        (A[1:-1,1:-1]<A[:-2,2:]) &
-        (A[1:-1,1:-1]<A[:-2,:-2]),1,0))
+    A2 = A2.at[1:-1, 1:-1].set(
+        jnp.where(
+            (A[1:-1, 1:-1] < A[:-2, 1:-1])
+            & (A[1:-1, 1:-1] < A[2:, 1:-1])
+            & (A[1:-1, 1:-1] < A[1:-1:, :-2])
+            & (A[1:-1, 1:-1] < A[1:-1:, 2:])
+            & (A[1:-1, 1:-1] < A[2:, 2:])
+            & (A[1:-1, 1:-1] < A[2:, :-2])
+            & (A[1:-1, 1:-1] < A[:-2, 2:])
+            & (A[1:-1, 1:-1] < A[:-2, :-2]),
+            1,
+            0,
+        )
+    )
 
-    ir, iz = jnp.nonzero(A2,size=min(nx,ny)//2)
+    ir, iz = jnp.nonzero(A2, size=min(nx, ny) // 2)
 
     @jax.jit
-    def _calc_point(i,j):
-        fR , fZ = psiR[i,j], psiZ[i,j]
-        fRR = (psi[i+1,j]-2*psi[i,j]+psi[i-1,j])/dR**2
-        fZZ = (psi[i,j+1]-2*psi[i,j]+psi[i,j-1])/dZ**2
-        fRZ = 0.5*(psi[i+1,j+1] + psi[i-1,j-1] -psi[i-1,j+1] - psi[i+1,j-1] )/(dR*dZ)
-        det = fRR*fZZ-0.25*fRZ**2
-        delta_R = -(fR*fZZ-0.5*fRZ*fZ)/det
-        delta_Z = -(fZ*fRR-0.5*fRZ*fR)/det
+    def _calc_point(i, j):
+        fR, fZ = psiR[i, j], psiZ[i, j]
+        fRR = (psi[i + 1, j] - 2 * psi[i, j] + psi[i - 1, j]) / dR**2
+        fZZ = (psi[i, j + 1] - 2 * psi[i, j] + psi[i, j - 1]) / dZ**2
+        fRZ = (
+            0.5
+            * (
+                psi[i + 1, j + 1]
+                + psi[i - 1, j - 1]
+                - psi[i - 1, j + 1]
+                - psi[i + 1, j - 1]
+            )
+            / (dR * dZ)
+        )
+        det = fRR * fZZ - 0.25 * fRZ**2
+        delta_R = -(fR * fZZ - 0.5 * fRZ * fZ) / det
+        delta_Z = -(fZ * fRR - 0.5 * fRZ * fR) / det
 
         return det, delta_R, delta_Z
 
-    _calc_point_vmap=jax.vmap(_calc_point,in_axes=(0,0))
+    _calc_point_vmap = jax.vmap(_calc_point, in_axes=(0, 0))
 
-    det, deltaR, deltaZ = _calc_point_vmap(ir,iz)
-    est_psi = psi[ir,iz]+0.5*(psiR[ir,iz]*deltaR + psiZ[ir,iz]*deltaZ)
-    est_R, est_Z = R[ir,iz] + deltaR, Z[ir,iz] + deltaZ
-    optmsk = jnp.where((jnp.abs(deltaR)<1.5*dR) & (jnp.abs(deltaZ)<1.5*dZ) & (det>0.0) & (ir>0),1,-1000)
-    xptmsk = jnp.where((jnp.abs(deltaR)<1.5*dR) & (jnp.abs(deltaZ)<1.5*dZ) & (det<=0.0) & (ir>0),1,-1000)
+    det, deltaR, deltaZ = _calc_point_vmap(ir, iz)
+    est_psi = psi[ir, iz] + 0.5 * (psiR[ir, iz] * deltaR + psiZ[ir, iz] * deltaZ)
+    est_R, est_Z = R[ir, iz] + deltaR, Z[ir, iz] + deltaZ
+    optmsk = jnp.where(
+        (jnp.abs(deltaR) < 1.5 * dR)
+        & (jnp.abs(deltaZ) < 1.5 * dZ)
+        & (det > 0.0)
+        & (ir > 0),
+        1,
+        -1e4,
+    )
+    xptmsk = jnp.where(
+        (jnp.abs(deltaR) < 1.5 * dR)
+        & (jnp.abs(deltaZ) < 1.5 * dZ)
+        & (det <= 0.0)
+        & (ir > 0),
+        1,
+        -1e4,
+    )
 
-    opoints = jnp.vstack((optmsk*est_R,optmsk*est_Z,optmsk*est_psi)).T
-    xpoints = jnp.vstack((xptmsk*est_R,xptmsk*est_Z,xptmsk*est_psi)).T
-    
+    opoints = jnp.vstack((optmsk * est_R, optmsk * est_Z, optmsk * est_psi)).T
+    xpoints = jnp.vstack((xptmsk * est_R, xptmsk * est_Z, xptmsk * est_psi)).T
+
     # Find primary O-point by sorting by distance from middle of domain
     Rmid = 0.5 * (R[-1, 0] + R[0, 0])
     Zmid = 0.5 * (Z[0, -1] + Z[0, 0])
-    Dmid = (opoints[:,0] - Rmid) ** 2 + (opoints[:,1]-Zmid) **2
+    Dmid = (opoints[:, 0] - Rmid) ** 2 + (opoints[:, 1] - Zmid) ** 2
     isort = jnp.argsort(Dmid)
 
-    opoints=opoints[isort,:]
+    opoints = opoints[isort, :]
 
     def _check_xpoint(xpt):
-        [r0,z0,psi0]=opoints[0,:]
-        [rx,zx,psix]=xpt
-        rl=jnp.linspace(r0,rx,21)
-        zl=jnp.linspace(z0,zx,21)
-        fpsil=f_psi(rl,zl)
-        psil=jnp.sign(psix-psi0)*fpsil
-        psimax=jnp.amax(psil)
+        [r0, z0, psi0] = opoints[0, :]
+        [rx, zx, psix] = xpt
+        rl = jnp.linspace(r0, rx, 31)
+        zl = jnp.linspace(z0, zx, 31)
+        fpsil = f_psi(rl, zl)
+        psil = jnp.sign(psix - psi0) * fpsil
+        psimax = jnp.amax(psil)
         idmin = jnp.argmin(psil)
-        xcheck = (psimax-psil[-1])/(psimax-psil[0])<0.001
-        ocheck = ((rl[idmin]-r0)**2 + (zl[idmin]-z0)**2)<1e-4
+        xcheck = (psimax - psil[-1]) / (psimax - psil[0]) < 0.001
+        ocheck = ((rl[idmin] - r0) ** 2 + (zl[idmin] - z0) ** 2) < 1e-4
 
-        return jnp.logical_and(xcheck,ocheck)
+        return jnp.logical_and(xcheck, ocheck)
 
     # Check xpoints to ensure they are valid using monotinicity principle
-    _check_xpoint_vmap=jax.vmap(_check_xpoint)
+    _check_xpoint_vmap = jax.vmap(_check_xpoint)
     xocheck = _check_xpoint_vmap(xpoints)
-    xptfilt = jnp.where(xocheck,1,1000)
-    xpoints = xpoints.at[:,2].set(xpoints[:,2]*xptfilt)
+    xptfilt = jnp.where(xocheck, 1, 1e15)
+    xpoints = xpoints.at[:, 2].set(xpoints[:, 2] * xptfilt)
 
     # Sort X-points by distance to primary O-point in psi space
-    psi_axis = opoints[0,2]
-    Daxis = (xpoints[:,2] - psi_axis) ** 2
+    psi_axis = opoints[0, 2]
+    Daxis = (xpoints[:, 2] - psi_axis) ** 2
     xsort = jnp.argsort(Daxis)
 
-    xpoints=xpoints[xsort,:]
+    xpoints = xpoints[xsort, :]
 
     return opoints, xpoints
 
@@ -142,17 +173,20 @@ def bitmask_region_growing(psin, seed_i, seed_j, threshold=1.0, max_iters=1000):
 
     def body_fn(state):
         mask, prev_mask, iter_count = state
-        up    = jnp.pad(mask[:-1, :], ((1, 0), (0, 0)))
-        down  = jnp.pad(mask[1:, :], ((0, 1), (0, 0)))
-        left  = jnp.pad(mask[:, :-1], ((0, 0), (1, 0)))
+        up = jnp.pad(mask[:-1, :], ((1, 0), (0, 0)))
+        down = jnp.pad(mask[1:, :], ((0, 1), (0, 0)))
+        left = jnp.pad(mask[:, :-1], ((0, 0), (1, 0)))
         right = jnp.pad(mask[:, 1:], ((0, 0), (0, 1)))
         neighbors = up | down | left | right
         new_mask = (psin < threshold) & neighbors
         updated_mask = mask | new_mask
         return updated_mask, mask, iter_count + 1
 
-    final_mask, _, _ = lax.while_loop(cond_fn, body_fn, (mask, jnp.zeros_like(psin, dtype=bool), 0))
+    final_mask, _, _ = lax.while_loop(
+        cond_fn, body_fn, (mask, jnp.zeros_like(psin, dtype=bool), 0)
+    )
     return final_mask
+
 
 @jax.jit
 def topology_mask(R, Z, psi, opoint, xpoint):
@@ -171,7 +205,7 @@ def topology_mask(R, Z, psi, opoint, xpoint):
     jx = jnp.argmin(jnp.abs(Z[0, :][None, :] - zx[:, None]), axis=1)
 
     offsets = jnp.array([-1, 0, 1])
-    di, dj = jnp.meshgrid(offsets, offsets, indexing='ij')
+    di, dj = jnp.meshgrid(offsets, offsets, indexing="ij")
     di = di.flatten()
     dj = dj.flatten()
 
@@ -182,7 +216,7 @@ def topology_mask(R, Z, psi, opoint, xpoint):
 
     block_vmap = jax.jit(jax.vmap(lambda i0, j0: block_fn(i0, j0), in_axes=(0, 0)))
     iis, jjs = block_vmap(ix, jx)
-    mask = mask.at[iis,jjs].set(2)
+    mask = mask.at[iis, jjs].set(2)
 
     # Seed point for flood-fill
     rind = jnp.argmin(jnp.abs(R[:, 0] - Ro))
@@ -204,9 +238,10 @@ def topology_mask(R, Z, psi, opoint, xpoint):
 
     revisit_vmap = jax.jit(jax.vmap(lambda i0, j0: revisit_fn(i0, j0), in_axes=(0, 0)))
     iis, jjs, vals = revisit_vmap(ix, jx)
-    mask = mask.at[iis,jjs].set(vals)
+    mask = mask.at[iis, jjs].set(vals)
 
     return mask == 1
+
 
 @jax.jit
 def region_grow(allowed, seed_i, seed_j, max_iters=1000):
@@ -331,19 +366,17 @@ def topology_mask1(R, Z, psi, opoint, xpoint):
 
     return final_mask
 
+
 @jax.jit
 def geom_mask(R, Z, opoint, xpoint):
 
     Ro, Zo = opoint[0, :2]
     Rx, Zx = xpoint[0, :2]
 
-    side = (
-        (Ro - Rx) * (R - Rx)
-        +
-        (Zo - Zx) * (Z - Zx)
-    )
+    side = (Ro - Rx) * (R - Rx) + (Zo - Zx) * (Z - Zx)
 
     return side > 0
+
 
 @jax.jit
 def core_mask_diverted(
@@ -370,17 +403,13 @@ def core_mask_diverted(
     )
 
     close_double_null = (
-        jnp.abs(
-            (xpoints[0,2] - xpoints[1,2])
-            /
-            (opoints[0,2] - xpoints[0,2])
-        )
-        < 0.1
+        jnp.abs((xpoints[0, 2] - xpoints[1, 2]) / (opoints[0, 2] - xpoints[0, 2])) < 0.1
     )
 
     mask = lax.cond(
         close_double_null,
-        lambda m: m & geom_mask(
+        lambda m: m
+        & geom_mask(
             R,
             Z,
             opoints,
@@ -392,46 +421,31 @@ def core_mask_diverted(
 
     return mask
 
+
 @jax.jit
 def build_plasma_domain(R, Z, limiter, psi):
 
     opts, xpts = find_critical_points(R, Z, psi)
 
-    valid = opts[0,2] > -1e2
+    valid = opts[0, 2] > -1e2
 
     def _valid_branch(_):
-        
-        diverted_mask = core_mask_diverted(
+
+        diverted_mask = core_mask_diverted(R, Z, psi, opts, xpts)
+
+        psib = xpts[0, 2]
+
+        dmask_inside_limiter = diverted_mask * limiter.mask_inside_limiter
+
+        psi_lim, limiter_mask, flag_limiter = limiter.core_mask_limiter(
             R,
             Z,
             psi,
-            opts,
-            xpts
+            psib,
+            dmask_inside_limiter,
         )
 
-        psib = xpts[0,2]
-
-        dmask_inside_limiter = (
-            diverted_mask *
-            limiter.mask_inside_limiter
-        )
-
-        psi_lim, limiter_mask, flag_limiter = (
-            limiter.core_mask_limiter(
-                R,
-                Z,
-                psi,
-                psib,
-                dmask_inside_limiter,
-            )
-        )
-
-        limited = (
-            jnp.sum(
-                limiter_mask *
-                limiter.mask_inside_limiter
-            ) > 0
-        )
+        limited = jnp.sum(limiter_mask * limiter.mask_inside_limiter) > 0
 
         plasma_mask = jnp.where(
             limited,
@@ -448,7 +462,7 @@ def build_plasma_domain(R, Z, limiter, psi):
         return PlasmaDomain(
             opoint=opts[0],
             xpoint=xpts[0],
-            psi_axis=opts[0,2],
+            psi_axis=opts[0, 2],
             psi_boundary=psi_boundary,
             mask=plasma_mask,
             limited=flag_limiter,
@@ -472,6 +486,7 @@ def build_plasma_domain(R, Z, limiter, psi):
         _invalid_branch,
         operand=None,
     )
+
 
 @jax.jit
 def _ray_endpoint(
@@ -600,7 +615,7 @@ def find_separatrix(
     psi_axis = domain.psi_axis
     psi_b = domain.psi_boundary
 
-    r0,z0 = domain.opoint[:2]
+    r0, z0 = domain.opoint[:2]
 
     # ---------------------------------------------------------
     # Normalised flux gives better numerical conditioning
@@ -656,7 +671,7 @@ def find_separatrix(
             z0,
             r1,
             z1,
-            1.0,      # psin=1 separatrix
+            1.0,  # psin=1 separatrix
             fpsi,
         )
 

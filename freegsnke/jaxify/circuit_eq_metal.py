@@ -1,12 +1,12 @@
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import equinox as eqx
 
 from .GSstaticsolver import Greens
-
-from .normal_modes import mode_decomposition
 from .implicit_euler import implicit_euler_solver
+from .normal_modes import mode_decomposition
+
 
 class metal_currents(eqx.Module):
     """Sets up framework for all metal currents. Calculates residuals of full
@@ -53,7 +53,6 @@ class metal_currents(eqx.Module):
     coil_self_ind: jax.Array
     normal_modes: eqx.Module
 
-
     def __init__(
         self,
         eq,
@@ -62,6 +61,7 @@ class metal_currents(eqx.Module):
         max_mode_frequency,
         max_internal_timestep,
         full_timestep,
+        selected_modes_mask=None,
         plasma_pts=None,
         coil_resist=None,
         coil_self_ind=None,
@@ -80,10 +80,10 @@ class metal_currents(eqx.Module):
             self.coil_resist = coil_resist
         else:
             self.coil_resist = jnp.asarray(eq.tokamak.coil_resist)
-        
+
         self.Rm1 = 1.0 / self.coil_resist
         self.active_coil_resistances = self.coil_resist[: self.n_active_coils]
-        
+
         # prepare inductance data
         if coil_self_ind is not None:
             if np.size(coil_self_ind) != self.n_coils**2:
@@ -108,10 +108,10 @@ class metal_currents(eqx.Module):
                 n_active_coils=self.n_active_coils,
             )
             self.max_mode_frequency = max_mode_frequency
-            self.initialize_for_eig()
+            self.initialize_for_eig(selected_modes_mask=selected_modes_mask)
 
         else:
-            self.max_mode_frequency = 0.
+            self.max_mode_frequency = 0.0
             self.initialize_for_no_eig()
 
         if flag_plasma:
@@ -134,14 +134,14 @@ class metal_currents(eqx.Module):
         # this is for passives alone
         selected_modes_mask = self.normal_modes.w_passive < self.max_mode_frequency
         freq_only_number = np.sum(selected_modes_mask)
-        
+
         # selected_modes_mask = [True,...,True, False,...,False]
         # this includes the actives too
         selected_modes_mask = np.concatenate(
             (np.ones(self.n_active_coils).astype(bool), selected_modes_mask)
         )
         self.n_independent_vars = np.sum(selected_modes_mask)
-        self.selected_modes_mask=jnp.asarray(selected_modes_mask)
+        self.selected_modes_mask = jnp.asarray(selected_modes_mask)
         # if verbose:
         print(f"   Active coils")
         print(
@@ -152,7 +152,7 @@ class metal_currents(eqx.Module):
             f"      {freq_only_number} selected with characteristic timescales larger than 'max_mode_frequency'"
         )
 
-    def initialize_for_eig(self):
+    def initialize_for_eig(self, selected_modes_mask):
         """Initializes the metal currents object for the case where vessel
         eigenmodes are used.
 
@@ -161,8 +161,23 @@ class metal_currents(eqx.Module):
         selected_modes_mask : np.ndarray
             Mask for the vessel normal modes to include in the circuit equation.
         """
+        if selected_modes_mask is None:
+            self.make_selected_mode_mask_from_max_freq()
+        else:
+            # Make selected modes mask from provided mask
+            self.n_independent_vars = np.sum(selected_modes_mask)
+            self.selected_modes_mask = jnp.array(selected_modes_mask)
+            fix_n_vessel_modes = self.n_independent_vars - self.n_active_coils
 
-        self.make_selected_mode_mask_from_max_freq()
+            print(f"   Active coils")
+            print(
+                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
+            )
+            print(f"   Passive structures")
+            print(f"      {fix_n_vessel_modes} selected using mask'")
+            print(
+                f"   Total number of modes = {self.n_independent_vars} ({self.n_active_coils} active coils + {fix_n_vessel_modes} passive structures)"
+            )
 
         # Id = Pm1 I
         # so to change base to truncated modes

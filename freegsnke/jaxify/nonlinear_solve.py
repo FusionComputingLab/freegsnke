@@ -98,6 +98,7 @@ class nl_solver(eqx.Module):
         blend_hatJ=0,
         max_mode_frequency=10**2.0,
         fix_n_vessel_modes=-1,
+        selected_modes_mask=None,
         threshold_dIy_dI=0.025,
         min_dIy_dI=0.01,
         mode_removal=True,
@@ -249,7 +250,7 @@ class nl_solver(eqx.Module):
         else:
             self.max_mode_frequency = max_mode_frequency
 
-        print("Instantiating nonlinear solver objects...")
+        print("Instantiating nonlinear solver objects and selecting modes...")
 
         plasma_pts = jnp.concatenate(
             (
@@ -266,6 +267,7 @@ class nl_solver(eqx.Module):
             flag_plasma=1,
             plasma_pts=plasma_pts,
             max_mode_frequency=self.max_mode_frequency,
+            selected_modes_mask=selected_modes_mask,
             max_internal_timestep=self.max_internal_timestep,
             full_timestep=self.dt_step,
             coil_resist=custom_coil_resist,
@@ -283,100 +285,6 @@ class nl_solver(eqx.Module):
         print("done.")
         print("-----")
 
-        print("Identifying mode selection criteria...")
-        if self.n_passive_coils > 0:
-            # # prepare ndIydI_no_GS for mode selection
-            # self.build_dIydI_noGS(
-            #     force_core_mask_linearization,
-            #     self.starting_dI,
-            #     profiles.diverted_core_mask,
-            #     verbose,
-            # )
-
-            # # select modes according to the provided thresholds:
-            # # include all modes that couple more than the threshold_dIy_dI
-            # # with respect to the strongest coupling vessel mode
-            # ordered_ndIydI_no_GS = np.sort(self.ndIydI_no_GS[self.n_active_coils :])
-            # strongest_coupling_vessel_mode = ordered_ndIydI_no_GS[-1]
-
-            if fix_n_vessel_modes >= 0:
-                # select modes based on ndIydI_no_GS up to fix_n_modes exactly
-                print(
-                    f"      'fix_n_vessel_modes' option selected --> passive structure modes that couple most to the strongest passive structure mode are being selected.",
-                    f" ------------NOT IMPLEMENTED YET-------------------",
-                )
-
-                # if fix_n_vessel_modes > 0:
-                #     threshold_value = ordered_ndIydI_no_GS[-fix_n_vessel_modes]
-                # else:  # zero modes to be selected
-                #     threshold_value = (
-                #         strongest_coupling_vessel_mode * 1.1
-                #     )  # scale up so no modes are selected
-
-                # mode_coupling_mask_include = np.concatenate(
-                #     (
-                #         [True] * self.n_active_coils,
-                #         self.ndIydI_no_GS[self.n_active_coils :] >= threshold_value,
-                #     )
-                # )
-                # mode_coupling_mask_exclude = np.concatenate(
-                #     (
-                #         [True] * self.n_active_coils,
-                #         self.ndIydI_no_GS[self.n_active_coils :] >= threshold_value,
-                #     )
-                # )
-                # the number of modes is being fixed:
-                mode_removal = False
-            else:
-                print(
-                    f"      'threshold_dIy_dI', 'min_dIy_dI', and 'max_mode_frequency' options selected --> passive structure modes are selected according to these thresholds."
-                )
-                # # select modes based on ndIydI_no_GS using values of threshold_dIy_dI
-                # mode_coupling_mask_include = np.concatenate(
-                #     (
-                #         [True] * self.n_active_coils,
-                #         self.ndIydI_no_GS[self.n_active_coils :]
-                #         >= threshold_dIy_dI * strongest_coupling_vessel_mode,
-                #     )
-                # )
-                # # exclude all modes that couple less than min_dIy_dI
-                # mode_coupling_mask_exclude = np.concatenate(
-                #     (
-                #         [True] * self.n_active_coils,
-                #         self.ndIydI_no_GS[self.n_active_coils :]
-                #         >= min_dIy_dI * strongest_coupling_vessel_mode,
-                #     )
-                # )
-        else:
-            print("      no passive modes present!")
-
-            # only active coils selected
-            mode_coupling_mask_include = [True] * self.n_active_coils
-
-            # exclude all modes that couple less than min_dIy_dI
-            mode_coupling_mask_exclude = mode_coupling_mask_include
-
-            # set mode removal to false
-            mode_removal = False
-
-        print("-----")
-
-        print(f"Initial mode selection:")
-
-        if fix_n_vessel_modes >= 0:
-            print(f"   Active coils")
-            print(
-                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
-            )
-            print(f"   Passive structures")
-            print(f"      {fix_n_vessel_modes} selected using 'fix_n_vessel_modes'")
-            print(
-                f"   Total number of modes = {self.evol_metal_curr.n_independent_vars} ({self.n_active_coils} active coils + {fix_n_vessel_modes} passive structures)"
-            )
-            print(
-                f"      (Note: some additional modes may be removed after Jacobian calculation if 'mode_removal=True')"
-            )
-        print("-----")
         # This solves the system of circuit eqs based on an assumption
         # for the direction of the plasma current distribution at time t+dt
         # NOT BEING USED
@@ -405,18 +313,7 @@ class nl_solver(eqx.Module):
 
         self.init_state = init_currs, init_psi, init_Iy
 
-        # this is the number of independent normal mode currents being used
-        # self.n_metal_modes = self.evol_metal_curr.n_independent_vars
-        # self.arange_currents = np.arange(self.n_metal_modes + 1)
-        # # re-build vector of vessel mode currents after mode selection
-        # self.build_current_vec(eq, profiles)
-
         print("-----")
-
-        # text for verbose mode
-        # self.text_nk_cycle = "This is NK cycle no {nkcycle}."
-        # self.text_psi_0 = "NK on psi has been skipped {skippedno} times. The residual on psi is {psi_res:.8f}."
-        # self.text_psi_1 = "The coefficients applied to psi are"
 
     def set_plasma_resistivity(self, plasma_resistivity):
         """
@@ -793,7 +690,7 @@ class nl_solver(eqx.Module):
 
         resid_psi = self.F_function_GS(trial_currents, trial_ppsi, profilePars)
 
-        resid_curr, _ = self.F_function_curr_it(
+        resid_curr, _ = self.F_function_curr(
             trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
         )
 
@@ -917,7 +814,7 @@ class nl_solver(eqx.Module):
         )
         trial_ppsi = psi.reshape(-1) - tpsi
 
-        resid, Iy = self.F_function_curr_it(
+        resid, Iy = self.F_function_curr(
             trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
         )
 
@@ -936,7 +833,7 @@ class nl_solver(eqx.Module):
         ppsi = psi.reshape(-1) - jnp.dot(jCurr, self.NK.coil_green)
 
         # 3. Jacobians w.r.t. curr and ppsi
-        Jacs, _ = jax.jacrev(self.F_function_curr_it, argnums=(0, 1), has_aux=True)(
+        Jacs, _ = jax.jacrev(self.F_function_curr, argnums=(0, 1), has_aux=True)(
             curr, ppsi, old_state, voltage_vec, plasma_params
         )
         J22, J21 = Jacs
@@ -1203,7 +1100,6 @@ class nl_solver(eqx.Module):
         # --- Both methods require initial Jacobian ---
         # Reinitialise Jac is step is too large
         if (Jac is None) and not (jnp.isnan(err)):
-            print("Initial Jac...")
             Jac = self.Jac_function_curr_GS(
                 trial_state, old_state, active_voltage_vec, profile_parameters
             )
@@ -1225,7 +1121,6 @@ class nl_solver(eqx.Module):
             min_alpha = 1e-3
             step_accepted = False
 
-            print("Backtracking...")
             while alpha >= min_alpha:
                 candidate_curr = trial_curr + alpha * direction
 
@@ -1254,26 +1149,28 @@ class nl_solver(eqx.Module):
             if not step_accepted or jnp.isnan(candidate_err):
                 if verbose:
                     print(
-                        f"\n[Warning] Step rejected at iteration {iterations+1}. trying staggered..."
+                        f"\n[Warning] Step rejected at iteration {iterations+1}. recomputing Jacobian..."
                     )
 
                 # # Recompute exact Jacobian
-                # Jac = self.Jac_function_curr_GS(state_after_resid, old_state, active_voltage_vec, profile_parameters)
-                # direction = jnp.linalg.solve(Jac, -resid)
+                Jac = self.Jac_function_curr_GS(
+                    candidate_state, old_state, active_voltage_vec, profile_parameters
+                )
+                direction = jnp.linalg.solve(Jac, -resid)
 
                 # # Try a conservative damped step
-                # candidate_curr = trial_curr + 0.01 * direction
+                candidate_curr = trial_curr + 0.1 * direction
                 # candidate_resid, candidate_state = self.F_function_curr_GS(
                 #     candidate_curr, old_state, active_voltage_vec, profile_parameters, tol_GS
                 # )
                 # candidate_err = float(jnp.linalg.norm(candidate_resid))
-                candidate_state = self.nlstepper2(
-                    active_voltage_vec,
-                    init_state,
-                    old_state,
-                    profile_parameters,
-                    max_solving_iterations=1,
-                )
+                # candidate_state = self.nlstepper2(
+                #     active_voltage_vec,
+                #     init_state,
+                #     old_state,
+                #     profile_parameters,
+                #     max_solving_iterations=1,
+                # )
                 candidate_curr = candidate_state[0]
                 candidate_resid, candidate_state = self.F_function_curr_GS(
                     candidate_curr,
@@ -1308,6 +1205,13 @@ class nl_solver(eqx.Module):
                     raise RuntimeError("Zero denominator in Broyden update.")
 
                 Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
+                if iterations > 10:
+                    Jac = self.Jac_function_curr_GS(
+                        candidate_state,
+                        old_state,
+                        active_voltage_vec,
+                        profile_parameters,
+                    )
 
             # Update state
             trial_curr = candidate_curr
@@ -1325,7 +1229,10 @@ class nl_solver(eqx.Module):
         # Final state:
         new_curr = trial_curr
         new_psi, jProfilePars = self.assign_currents_solve_GS(
-            new_curr, state_after_resid[1], profile_parameters[0], rtol_NK=1e-8
+            new_curr,
+            state_after_resid[1],
+            profile_parameters[0],
+            rtol_NK=tol_GS,
         )
 
         new_Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, new_psi))

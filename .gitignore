@@ -9,6 +9,7 @@ __pycache__
 .vscode
 examples/test*
 examples/*.geqdsk
+examples/*.nc
 examples/*.mat
 examples/Geof*
 examples/*.pdf

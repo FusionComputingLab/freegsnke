@@ -173,7 +173,11 @@ class JFiesta_Topeol(eqx.Module):
 class JLao85(eqx.Module):
 
     init_params: jax.Array
-    Ip_logic: bool
+    Ip_logic: bool = eqx.field(static=True)
+    alpha_logic: bool = eqx.field(static=True)
+    beta_logic: bool = eqx.field(static=True)
+    n_alpha: int = eqx.field(static=True)
+    n_beta: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -186,23 +190,33 @@ class JLao85(eqx.Module):
         Ip_logic=True,
     ):
 
-        par_alpha = jnp.array(np.array(alpha))
-        par_beta = jnp.array(np.array(beta))
-
-        if alpha_logic:
-            par_alpha = jnp.concatenate((par_alpha, jnp.array([-jnp.sum(par_alpha)])))
-        if beta_logic:
-            par_beta = jnp.concatenate((par_beta, jnp.array([-jnp.sum(par_beta)])))
-
-        self.init_params = (jnp.array(Ip), (par_alpha, par_beta))
+        par_alpha = jnp.array(alpha)
+        par_beta = jnp.array(beta)
+        self.n_alpha = len(alpha)
+        self.n_beta = len(beta)
+        self.init_params = (jnp.array(Ip), jnp.concatenate((par_alpha, par_beta)))
+        self.alpha_logic = alpha_logic
+        self.beta_logic = beta_logic
         self.Ip_logic = Ip_logic
 
     @jax.jit
     def jtor(self, solver, profilePars, psi, psia, psib, plasmadomain):
 
         # Extract profile information
-        Ip, (alpha, beta) = profilePars
-        Raxis = 1.0
+        (Ip, alphabeta) = profilePars
+        ind_alpha = alphabeta[: self.n_alpha]
+        ind_beta = alphabeta[self.n_alpha :]
+
+        if self.alpha_logic:
+            alpha = jnp.concatenate((ind_alpha, jnp.array([-jnp.sum(ind_alpha)])))
+        else:
+            alpha = ind_alpha
+
+        if self.beta_logic:
+            beta = jnp.concatenate((ind_beta, jnp.array([-jnp.sum(ind_beta)])))
+        else:
+            beta = ind_beta
+
         alpha_exp = jnp.arange(0, len(alpha))
         beta_exp = jnp.arange(0, len(beta))
 

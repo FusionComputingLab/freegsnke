@@ -19,13 +19,14 @@ You should have received a copy of the GNU Lesser General Public License
 along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.   
 """
 
-import numpy as np
-import jax.numpy as jnp
 import equinox as eqx
 import jax
-# from scipy.linalg import solve, solve_sylvester
+import jax.numpy as jnp
+import numpy as np
 
 from .implicit_euler import implicit_euler_solver
+
+# from scipy.linalg import solve, solve_sylvester
 
 
 class linear_solver(eqx.Module):
@@ -34,6 +35,7 @@ class linear_solver(eqx.Module):
     It needs the Jacobian of the plasma current distribution with respect to all of the
     independent currents, dIy/dI.
     """
+
     max_internal_timestep: float
     full_timestep: float
     plasma_norm_factor: float
@@ -56,8 +58,7 @@ class linear_solver(eqx.Module):
     M0matrix: jax.Array
     dMmatrix: jax.Array
     solver: eqx.Module
-    # forcing_pars_matrix: jax.Array
-
+    forcing_pars_matrix: jax.Array
 
     def __init__(
         self,
@@ -125,13 +126,16 @@ class linear_solver(eqx.Module):
         self.Lambdam1 = evol_metal_curr.Lambdam1
         self.n_independent_vars = jnp.shape(self.Lambdam1)[0]
 
-        self.n_active_coils, self.n_coils = evol_metal_curr.n_active_coils, evol_metal_curr.n_coils
+        self.n_active_coils, self.n_coils = (
+            evol_metal_curr.n_active_coils,
+            evol_metal_curr.n_coils,
+        )
 
         self.plasma_resistance_1d = plasma_resistance_1d
         self.hatIy0 = hatIy
         self.Myy_hatIy0 = handleMyy(hatIy)
         self.set_linearization_point(Jacobians)
-        
+
         # # dummy vessel voltage vector
         # self.empty_U = jnp.zeros(jnp.shape(self.Pm1Rm1)[1])
         # # dummy voltage vec for eig modes
@@ -200,32 +204,30 @@ class linear_solver(eqx.Module):
         )
 
         # M0 matrix
-        M0matrix = jnp.zeros(
-            (self.n_independent_vars + 1, self.n_independent_vars + 1)
-        )
+        M0matrix = jnp.zeros((self.n_independent_vars + 1, self.n_independent_vars + 1))
         # metal-metal before plasma
-        M0matrix = M0matrix.at[: self.n_independent_vars, 
-                               : self.n_independent_vars].set(self.Lambdam1)
-        
+        M0matrix = M0matrix.at[
+            : self.n_independent_vars, : self.n_independent_vars
+        ].set(self.Lambdam1)
+
         # metal to plasma
         M0matrix = M0matrix.at[-1, :-1].set(jnp.dot(self.MyeP, self.hatIy0))
         M0matrix = M0matrix.at[-1, :].divide(nRp)
         self.M0matrix = M0matrix
 
         # dM matrix
-        dMmatrix = jnp.zeros(
-            (self.n_independent_vars + 1, self.n_independent_vars + 1)
-        )
+        dMmatrix = jnp.zeros((self.n_independent_vars + 1, self.n_independent_vars + 1))
         # metal-metal plasma-mediated
-        dMmatrix = dMmatrix.at[: self.n_independent_vars,
-                               : self.n_independent_vars].set(jnp.matmul(
-                                self.Pm1Rm1Mey, self.dIydI[:, :-1])
-                               )
+        dMmatrix = dMmatrix.at[
+            : self.n_independent_vars, : self.n_independent_vars
+        ].set(jnp.matmul(self.Pm1Rm1Mey, self.dIydI[:, :-1]))
         # plasma to metal
         dMmatrix = dMmatrix.at[:-1, -1].set(jnp.dot(self.Pm1Rm1Mey, self.dIydI[:, -1]))
-        
+
         # metal to plasma plasma-mediated
-        dMmatrix = dMmatrix.at[-1, :-1].set(jnp.dot(self.dIydI[:, :-1].T, self.Myy_hatIy0))
+        dMmatrix = dMmatrix.at[-1, :-1].set(
+            jnp.dot(self.dIydI[:, :-1].T, self.Myy_hatIy0)
+        )
         dMmatrix = dMmatrix.at[-1, -1].set(jnp.dot(self.dIydI[:, -1], self.Myy_hatIy0))
         dMmatrix = dMmatrix.at[-1, :].divide(nRp)
         self.dMmatrix = dMmatrix
@@ -234,17 +236,16 @@ class linear_solver(eqx.Module):
 
         # build necessary terms to incorporate forcing term from variations of the profile parameters
         # MIdot + RI = V - self.Vm1Rm12Mey_plus@self.dIydpars@d_profiles_pars_dt
-        # if self.dIydtheta is not None:
-        #     Pm1Rm1Mey_plus = jnp.concatenate(
-        #         (self.Pm1Rm1Mey, self.Myy_hatIy0[jnp.newaxis] / nRp), axis=0
-        #     )
-        #     self.forcing_pars_matrix = jnp.matmul(Pm1Rm1Mey_plus, self.dIydtheta)
+        Pm1Rm1Mey_plus = jnp.concatenate(
+            (self.Pm1Rm1Mey, self.Myy_hatIy0[jnp.newaxis] / nRp), axis=0
+        )
+        self.forcing_pars_matrix = jnp.matmul(Pm1Rm1Mey_plus, self.dIydtheta)
 
     def stepper(
         self,
         It,
         active_voltage_vec,
-        # dtheta_dt,
+        dtheta_dt,
     ):
         """Executes the time advancement. Uses the implicit_euler instance.
 
@@ -261,7 +262,7 @@ class linear_solver(eqx.Module):
 
         # baseline forcing term (from the active coil voltages)
         empty_U = jnp.zeros(self.Pm1Rm1.shape[1])
-        n_active_coils=active_voltage_vec.size
+        n_active_coils = active_voltage_vec.size
         empty_U = empty_U.at[:n_active_coils].set(active_voltage_vec)
 
         forcing = jnp.zeros(self.n_independent_vars + 1)
@@ -270,7 +271,7 @@ class linear_solver(eqx.Module):
 
         # additional forcing due to the time derivative of profile parameters
         # if self.forcing_pars_matrix is not None:
-        #     self.forcing -= np.dot(self.forcing_pars_matrix, dtheta_dt)
+        forcing -= np.dot(self.forcing_pars_matrix, dtheta_dt)
 
         Itpdt = self.solver.full_stepper(It, forcing)
 
@@ -301,9 +302,7 @@ class linear_solver(eqx.Module):
         # deformable plasma metrics
         print(f"   Deformable plasma metrics:")
         print(f"      Growth rate = {growth_rates} [1/s]")
-        print(
-            f"      Instability timescale = {instability_timescale} [s]"
-        )
+        print(f"      Instability timescale = {instability_timescale} [s]")
 
         # full set of characteristic timescales (circuits only, no plasma)
         # evalues, evectors = np.linalg.eig(self.Mmatrix[:-1, :-1])

@@ -15,7 +15,7 @@ class KrylovSolver(eqx.Module):
     solver: lx.GMRES = eqx.field(static=True)
 
     def __init__(self, tol):
-        self.solver = lx.GMRES(atol=tol, rtol=tol, restart=10)
+        self.solver = lx.GMRES(atol=tol, rtol=tol, restart=20)
 
     def __call__(self, A, b):
         operator = lx.FunctionLinearOperator(A, b)
@@ -602,7 +602,7 @@ def _nksolve(
             rel_change > target_relative_tolerance, (iter < max_solving_iterations)
         )
 
-    rel_change = jnp.maximum(rel_change, 2 * target_relative_tolerance)
+    # rel_change = jnp.maximum(rel_change, 2 * target_relative_tolerance)
     while condfun(rel_change, iter):
         if rel_change > Picard_handover:
             log.append("-----")
@@ -866,7 +866,7 @@ def _nsolve(
         verbose,
     ) = solver_params
 
-    res0 = solver.F_function2(trial_plasma_psi, tokamak_psi, profilePars)
+    res0 = solver.F_function(trial_plasma_psi, tokamak_psi, profilePars)
     norm_rel_change = solver.relative_norm_residual(res0, trial_plasma_psi)
     rel_change, del_psi = solver.relative_del_residual(res0, trial_plasma_psi)
     relative_change = 1.0 * rel_change
@@ -883,14 +883,14 @@ def _nsolve(
     iter = 0
 
     def Ffunc(x):
-        return solver.F_function2(x, tokamak_psi, profilePars)
+        return solver.F_function(x, tokamak_psi, profilePars)
 
     def condfun(rel_change, iter):
         return jnp.logical_and(
             rel_change > target_relative_tolerance, (iter < max_solving_iterations)
         )
 
-    rel_change = jnp.maximum(rel_change, 2 * target_relative_tolerance)
+    # rel_change = jnp.maximum(rel_change, 2 * target_relative_tolerance)
 
     while condfun(rel_change, iter):
         log.append("-----")
@@ -898,14 +898,14 @@ def _nsolve(
         psi0 = trial_plasma_psi
         if jnp.mod(iter, lag_Jacobian) == 0:
             log.append("...Assembling Jacobian...")
-            Jmat = jax.jacfwd(solver.F_function2, argnums=0)(
+            Jmat = jax.jacfwd(solver.F_function, argnums=0)(
                 trial_plasma_psi, tokamak_psi, profilePars
             )
         update = jnp.linalg.solve(Jmat, res0)
         err = jnp.linalg.norm(update)
 
         trial_plasma_psi = trial_plasma_psi - update
-        res0 = solver.F_function2(trial_plasma_psi, tokamak_psi, profilePars)
+        res0 = solver.F_function(trial_plasma_psi, tokamak_psi, profilePars)
         norm_rel_change = solver.relative_norm_residual(update, trial_plasma_psi)
         rel_change, del_psi = solver.relative_del_residual(update, trial_plasma_psi)
         relative_change = 1.0 * rel_change
@@ -941,10 +941,10 @@ def _nsolve_jvp(solver, solver_params, primals, tangents):
     opsi = _nsolve(solver, solver_params, trial_plasma_psi, tokamak_psi, profilePars)
 
     def Ffunc(x):
-        return solver.F_function2(x, tokamak_psi, profilePars)
+        return solver.F_function(x, tokamak_psi, profilePars)
 
     def Floc(t, p):
-        return solver.F_function2(opsi, t, p)
+        return solver.F_function(opsi, t, p)
 
     res0, jvp_res0 = jax.jvp(
         Floc,

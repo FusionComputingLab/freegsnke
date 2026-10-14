@@ -32,7 +32,7 @@ import numpy as np
 
 from . import nk_solver
 from .circuit_eq_metal import metal_currents
-from .GSstaticsolver import NKGSsolver
+from .GSstaticsolver import KrylovSolver, NKGSsolver
 from .simplified_solve import simplified_solver_J1
 
 # from .linear_solve import linear_solver
@@ -79,9 +79,10 @@ class nl_solver(eqx.Module):
     max_mode_frequency: float
     evol_metal_curr: eqx.Module
     n_metal_modes: int
-    vessel_modes_greens: jax.Array
+    # vessel_modes_greens: jax.Array
     init_state: tuple
-    simplified_solver_J1: eqx.Module
+    # simplified_solver_J1: eqx.Module
+    krylov_solver: eqx.Module
 
     def __init__(
         self,
@@ -211,6 +212,7 @@ class nl_solver(eqx.Module):
 
         # storing the static solver
         self.NK = GSStaticSolver
+        self.krylov_solver = KrylovSolver(tol=1e-6)
         # vessel_currents_vec is the vector of tokamak coil currents (the metal values, not the normal modes)
         # initial self.vessel_currents_vec values are taken from eq.tokamak
         # does not include plasma current
@@ -219,13 +221,13 @@ class nl_solver(eqx.Module):
             [eq_currents[key] for key in eq_currents.keys()]
         )
 
-        init_psi = self.NK.solve(
-            eq.psi(),
-            profiles.init_params,
-            vessel_currents_vec,
-            target_relative_tolerance=target_relative_tolerance_linearization,
-            verbose=False,
-        )
+        # init_psi = self.NK.solve(
+        #     eq.psi(),
+        #     profiles.init_params,
+        #     vessel_currents_vec,
+        #     target_relative_tolerance=target_relative_tolerance_linearization,
+        #     verbose=False,
+        # )
         print("-----")
 
         # instantiate the Myy_handler object
@@ -276,9 +278,9 @@ class nl_solver(eqx.Module):
         self.n_metal_modes = self.evol_metal_curr.n_independent_vars
 
         # prepare the vectorised green functions of the vessel modes
-        self.vessel_modes_greens = (
-            self.evol_metal_curr.normal_modes.normal_modes_greens(eq._vgreen)
-        )
+        # self.vessel_modes_greens = (
+        #     self.evol_metal_curr.normal_modes.normal_modes_greens(eq._vgreen)
+        # )
         # build full vector of vessel mode currents
         # self.build_current_vec(eq, profiles)
 
@@ -288,16 +290,16 @@ class nl_solver(eqx.Module):
         # This solves the system of circuit eqs based on an assumption
         # for the direction of the plasma current distribution at time t+dt
         # NOT BEING USED
-        self.simplified_solver_J1 = simplified_solver_J1(
-            Lambdam1=self.evol_metal_curr.Lambdam1,
-            P=self.evol_metal_curr.P,
-            Pm1=self.evol_metal_curr.Pm1,
-            Rm1=jnp.diag(self.evol_metal_curr.Rm1),
-            Mey=self.evol_metal_curr.Mey_matrix,
-            plasma_norm_factor=self.plasma_norm_factor,
-            plasma_resistance_1d=self.plasma_resistance_1d,
-            full_timestep=self.dt_step,
-        )
+        # self.simplified_solver_J1 = simplified_solver_J1(
+        #     Lambdam1=self.evol_metal_curr.Lambdam1,
+        #     P=self.evol_metal_curr.P,
+        #     Pm1=self.evol_metal_curr.Pm1,
+        #     Rm1=jnp.diag(self.evol_metal_curr.Rm1),
+        #     Mey=self.evol_metal_curr.Mey_matrix,
+        #     plasma_norm_factor=self.plasma_norm_factor,
+        #     plasma_resistance_1d=self.plasma_resistance_1d,
+        #     full_timestep=self.dt_step,
+        # )
         print("Setting initial state...")
 
         init_currs = jnp.zeros(self.n_metal_modes + 1)
@@ -307,10 +309,13 @@ class nl_solver(eqx.Module):
         init_currs = init_currs.at[-1].set(
             profiles.init_params[0] / self.plasma_norm_factor
         )
+
+        init_psi, _ = self.assign_currents_solve_GS(
+            init_currs, eq.psi(), profiles.init_params[1], rtol_NK=1e-8
+        )
         init_Iy = self.limiter_handler.Iy_from_jtor(
             self.NK.jtor(profiles.init_params, init_psi)
         )
-
         self.init_state = init_currs, init_psi, init_Iy
 
         print("-----")
@@ -441,13 +446,13 @@ class nl_solver(eqx.Module):
 
         return psi_new, jProfilePars
 
-    def calculate_Iy_GS(self, trial_psi, currents, profilePars):
+    def calculate_Iy_GS(self, currents, trial_psi, profilePars):
 
         psi_new, jProfilePars = self.assign_currents_solve_GS(
             currents,
             trial_psi,
             profilePars,
-            rtol_NK=1e-6,
+            rtol_NK=1e-8,
         )
 
         Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, psi_new))
@@ -455,28 +460,230 @@ class nl_solver(eqx.Module):
 
         return Iy, hatIy
 
-    def calculate_hatIy(self, trial_currents, plasma_psi, profilePars):
+    @jax.jit
+    def calculate_Iy_noGS(self, currents, plasma_psi, profilePars):
 
         nr, nz = self.eqR.shape
-        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
+        jCurr, jProfilePars = self.assign_currents(currents, profilePars)
         tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        Iy = self.limiter_handler.Iy_from_jtor(
+            self.NK.jtor(jProfilePars, (tpsi + plasma_psi).reshape(nr, nz))
+        )
+        hatIy = self.limiter_handler.normalize_sum(Iy)
 
-        hatIy = self.limiter_handler.hat_Iy_from_jtor(
-            self.NK.jtor(jProfilePars, (plasma_psi + tpsi).reshape((nr, nz)))
+        return Iy, hatIy
+
+    def build_linearization(self, currents, psi, profilePars):
+
+        Jacs, hatIy = jax.jacfwd(self.calculate_Iy_GS, argnums=(0, 2), has_aux=True)(
+            currents, psi, profilePars
         )
 
-        return hatIy
+        return Jacs, hatIy
 
-    def build_linearization(self, init_psi, currents, profilePars):
+    @jax.jit
+    def build_linearization2(self, currents, plasma_psi, profilePars):
 
-        Jmat, hatIy = jax.jacfwd(self.calculate_Iy_GS, argnums=(1, 2), has_aux=True)(
-            init_psi, currents, profilePars
+        (dIydIe_noGS, dIydpsi_noGS, dIydtheta_noGS), hatIy = jax.jacfwd(
+            self.calculate_Iy_noGS, argnums=(0, 1, 2), has_aux=True
+        )(currents, plasma_psi, profilePars)
+
+        # Compute VJPs for the implicit Grad-Shafranov operator
+        _, vjp_gs = jax.vjp(
+            lambda p: self.F_function_GS(currents, p, profilePars), plasma_psi
+        )
+        _, vjp_I = jax.vjp(
+            lambda c: self.F_function_GS(c, plasma_psi, profilePars), currents
+        )
+        _, vjp_pars = jax.vjp(
+            lambda pars: self.F_function_GS(currents, plasma_psi, pars), profilePars
         )
 
-        dIydI = Jmat[0]
-        dIydtheta = Jmat[1]
+        # Adjoint linear solve: Solve (dG/dpsi)^T * lambda = dIydpsi_noGS
+        # x0 set to zero vector (x0=None) for stable Krylov subspace initialization
+        def solve_adjoint_row(b):
+            lam, _ = jax.scipy.sparse.linalg.gmres(
+                lambda x: vjp_gs(x)[0],
+                b,
+                x0=b,
+                restart=10,
+                solve_method="incremental",
+                atol=1e-6,
+            )
+            return lam
 
-        return (dIydI, dIydtheta), hatIy
+        # Solve adjoint system across all RHS rows
+        lambdas = jax.vmap(solve_adjoint_row)(dIydpsi_noGS)
+
+        # Map lambdas through parameter VJPs to compute Schur complement additions
+        J_Ie = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
+        J_pars = jax.vmap(lambda lam: vjp_pars(lam)[0])(lambdas)
+
+        dIydIe = dIydIe_noGS - J_Ie
+        dIydtheta = dIydtheta_noGS - J_pars
+
+        return (dIydIe, dIydtheta), hatIy
+
+    @jax.jit
+    def build_linearization3(self, currents, plasma_psi, profilePars):
+        (dIydIe_noGS, dIydtheta_noGS), hatIy = jax.jacfwd(
+            self.calculate_Iy_noGS, argnums=(0, 2), has_aux=True
+        )(currents, plasma_psi, profilePars)
+
+        nIe = currents.size
+        nTheta = profilePars.size
+
+        # ==========================================================
+        # Gψ operator
+        # ==========================================================
+        # _, vjp_gs = jax.vjp(
+        #     lambda p: self.F_function_GS(currents, p, profilePars),
+        #     plasma_psi,
+        # )
+
+        # _, Gpsi = jax.linearize(
+        #     lambda p: self.F_function_GS(currents, p, profilePars),
+        #     plasma_psi,
+        # )
+        _, Gpsi = jax.linearize(
+            lambda psi: self.F_function_GS(
+                currents,
+                psi,
+                profilePars,
+            ),
+            plasma_psi,
+        )
+
+        # key = jax.random.PRNGKey(0)
+        # x = jax.random.normal(key, plasma_psi.shape)
+        # y = jax.random.normal(key, plasma_psi.shape)
+        # lhs = jnp.vdot(y, Gpsi(x))
+        # rhs = jnp.vdot(vjp_gs(y)[0], x)
+        # print(lhs)
+        # print(rhs)
+        # print(abs(lhs-rhs))
+        # ==========================================================
+        # Iyψ operator
+        # ==========================================================
+
+        _, Iypsi = jax.linearize(
+            lambda psi: self.calculate_Iy_noGS(
+                currents,
+                psi,
+                profilePars,
+            )[0],
+            plasma_psi,
+        )
+
+        # ==========================================================
+        # Current sensitivities
+        # ==========================================================
+
+        current_basis = jnp.eye(nIe)
+
+        def current_direction(v):
+
+            # RHS = -(dG/dIe)v
+            _, rhs = jax.jvp(
+                lambda Ie: self.F_function_GS(
+                    Ie,
+                    plasma_psi,
+                    profilePars,
+                ),
+                (currents,),
+                (v,),
+            )
+
+            # dpsi, _ = jax.scipy.sparse.linalg.gmres(
+            #     Gpsi,
+            #     -rhs,
+            #     restart=10,
+            #     solve_method="incremental",
+            #     atol=1e-6,
+            # )
+            dpsi = self.NK.krylov_solver(Gpsi, -rhs)
+
+            # implicit term
+            implicit = Iypsi(dpsi)
+
+            # explicit term
+            _, explicit = jax.jvp(
+                lambda Ie: self.calculate_Iy_noGS(
+                    Ie,
+                    plasma_psi,
+                    profilePars,
+                )[0],
+                (currents,),
+                (v,),
+            )
+
+            # jax.debug.print("v shape {}", v.shape)
+            # jax.debug.print("rhs shape {}", rhs.shape)
+            # jax.debug.print("dpsi shape {}", dpsi.shape)
+
+            return implicit + explicit
+
+        dIy_dIe = jax.vmap(current_direction)(current_basis)
+
+        # ==========================================================
+        # Profile parameter sensitivities
+        # ==========================================================
+
+        theta_basis = jnp.eye(nTheta)
+
+        def theta_direction(v):
+
+            _, rhs = jax.jvp(
+                lambda pars: self.F_function_GS(
+                    currents,
+                    plasma_psi,
+                    pars,
+                ),
+                (profilePars,),
+                (v,),
+            )
+
+            # dpsi, _ = jax.scipy.sparse.linalg.gmres(
+            #     Gpsi,
+            #     -rhs,
+            #     restart=10,
+            #     solve_method="incremental",
+            #     atol=1e-6,
+            # )
+            dpsi = self.NK.krylov_solver(Gpsi, -rhs)
+
+            implicit = Iypsi(dpsi)
+
+            _, explicit = jax.jvp(
+                lambda pars: self.calculate_Iy_noGS(
+                    currents,
+                    plasma_psi,
+                    pars,
+                )[0],
+                (profilePars,),
+                (v,),
+            )
+
+            return implicit + explicit
+
+        dIy_dTheta = jax.vmap(theta_direction)(theta_basis)
+
+        # ----------------------------------------------------------
+        # Shapes:
+        #
+        # dIy_dIe    : (nIe, nIy)
+        # dIy_dTheta : (nTheta, nIy)
+        #
+        # transpose if you want:
+        #
+        # (nIy, nIe)
+        # (nIy, nTheta)
+        # ----------------------------------------------------------
+
+        return (
+            dIy_dIe.T,
+            dIy_dTheta.T,
+        ), hatIy
 
     # def make_blended_hatIy_(self, hatIy1, blend):
     #     """
@@ -632,15 +839,68 @@ class nl_solver(eqx.Module):
         currents_old, _, Iy_old = old_state
         Id_old = currents_old[:-1]
         timestep = self.dt_step
-        jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
+        # jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
 
         # Calculate hatIy from psi
-        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        nr, nz = old_state[1].shape
-        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr, nz))
-        jtor = self.NK.jtor(profileParsIp, trial_psi)
-        Iy = self.limiter_handler.Iy_from_jtor(jtor)
-        hatIy = self.limiter_handler.normalize_sum(Iy)
+        Iy, hatIy = self.calculate_Iy_noGS(trial_currents, trial_ppsi, profilePars)
+
+        Rp = jnp.sum(self.plasma_resistance_1d * var_resis * hatIy * hatIy)
+
+        Pm1Rm1 = self.evol_metal_curr.Pm1 @ jnp.diag(self.evol_metal_curr.Rm1)
+
+        full_vec = jnp.zeros(Pm1Rm1.shape[1])
+        n_active_coils = active_voltage_vec.size
+        full_vec = full_vec.at[:n_active_coils].set(active_voltage_vec)
+
+        # Residual for circuit equations
+        resid1 = self.evol_metal_curr.Lambdam1 @ (Id - Id_old)
+        resid1 += jnp.matmul(Pm1Rm1, self.evol_metal_curr.Mey_matrix) @ (Iy - Iy_old)
+        resid1 += timestep * Id
+        resid1 -= timestep * (Pm1Rm1 @ full_vec)
+
+        # Residual for plasma current equation
+        resid2 = (
+            jnp.dot(
+                hatIy,
+                (
+                    self.handleMyy(Iy - Iy_old)
+                    + (self.evol_metal_curr.Mey_matrix.T @ self.evol_metal_curr.P)
+                    @ (Id - Id_old)
+                ),
+            )
+            / Rp
+        )
+        resid2 += timestep * Ip
+
+        resid = jnp.zeros_like(trial_currents)
+        resid = resid.at[0:-1].set(resid1)
+        resid = resid.at[-1].set(resid2)
+
+        return resid, Iy
+
+    @jax.jit
+    def F_function_curr_full(
+        self,
+        trial_currents,
+        trial_ppsi,
+        old_currents,
+        old_ppsi,
+        active_voltage_vec,
+        plasma_params,
+    ):
+
+        profilePars, var_resis = plasma_params
+
+        Id = trial_currents[:-1]
+        Ip = trial_currents[-1] * self.plasma_norm_factor
+        Id_old = old_currents[:-1]
+        timestep = self.dt_step
+
+        # Calculate Iyold from old_ppsi
+        Iy_old, hatIy0 = self.calculate_Iy_noGS(old_currents, old_ppsi, profilePars)
+
+        # Calculate hatIy from ppsi
+        Iy, hatIy = self.calculate_Iy_noGS(trial_currents, trial_ppsi, profilePars)
 
         Rp = jnp.sum(self.plasma_resistance_1d * var_resis * hatIy * hatIy)
 
@@ -774,6 +1034,72 @@ class nl_solver(eqx.Module):
 
         return iterated_ppsi - trial_ppsi
 
+    def F_reduced_curr_GS(
+        self, trial_currents, old_state, active_voltage_vec, plasma_params, rtol_GS
+    ):
+        """Full non-linear system of circuit eqs written as root problem
+        in the vector of current values at time t+dt.
+        Note that, differently from self.F_function_curr, here the plasma flux
+        is not imposed, but self-consistently solved for based on the input trial_currents.
+
+        Lambda^-1 * Id_dot + P^-1 * R_{m,m}^-1 * M_{m,y} * Iy_dot + Id - P^-1 * R_{m,m}^-1 * V_m = 0
+        hatIy^T * ( M_{y,y} * Iy_dot + M_{y_m} * P * Id_dot + R_{y,y} * Iy ) / R_p = 0
+
+        Parameters
+        ----------
+        trial_currents : np.array
+            Vector of current values. Same format as self.currents_vec.
+        active_voltage_vec : np.array
+            Vector of active voltages for the active coils, applied between t and t+dt.
+        rtol_NK : float
+            Relative tolerance to be used in the static GS problem.
+
+        Returns
+        -------
+        np.array
+            Residual for circuit eq and plasma current eq
+        """
+        profilePars, var_resis = plasma_params
+
+        # Get old GS solution corresponding to old currents
+        jCurr, jProfilePars = self.assign_currents(old_state[0], profilePars)
+        tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        psi = self.NK.solve(
+            old_state[1],
+            jProfilePars,
+            jCurr,
+            target_relative_tolerance=rtol_GS,
+            verbose=False,
+            max_solving_iterations=10,
+        )
+        old_ppsi = psi.reshape(-1) - tpsi
+
+        # Get new GS solution corresponding to trial currents
+        jCurr, jProfilePars = self.assign_currents(trial_currents, profilePars)
+        tpsi = jnp.dot(jCurr, self.NK.coil_green)
+        psi = self.NK.solve(
+            old_state[1],
+            jProfilePars,
+            jCurr,
+            target_relative_tolerance=rtol_GS,
+            verbose=False,
+            max_solving_iterations=10,
+        )
+        trial_ppsi = psi.reshape(-1) - tpsi
+
+        resid, Iy = self.F_function_curr_full(
+            trial_currents,
+            trial_ppsi,
+            old_state[0],
+            old_ppsi,
+            active_voltage_vec,
+            plasma_params,
+        )
+
+        new_state = (trial_currents, psi, Iy)
+
+        return resid, new_state
+
     def F_function_curr_GS(
         self, trial_currents, old_state, active_voltage_vec, plasma_params, rtol_GS
     ):
@@ -849,10 +1175,12 @@ class nl_solver(eqx.Module):
             out_flat = vjp_gs(b_flat)[0]
             return out_flat
 
+        # def solve_with_gmres(b):
+        #     return jax.scipy.sparse.linalg.gmres(
+        #         op_vjp_gs, b, x0=b, restart=10, solve_method="incremental", atol=1e-6
+        #     )[0]
         def solve_with_gmres(b):
-            return jax.scipy.sparse.linalg.gmres(
-                op_vjp_gs, b, x0=b, restart=10, solve_method="incremental", atol=1e-6
-            )[0]
+            return self.krylov_solver(op_vjp_gs, b)
 
         lambdas = jax.vmap(solve_with_gmres)(J21)
 
@@ -865,6 +1193,73 @@ class nl_solver(eqx.Module):
         Jpert = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
 
         return J22 - Jpert
+
+    @jax.jit
+    def Jac_function_curr_full_GS(
+        self, trial_state, old_state, voltage_vec, plasma_params
+    ):
+
+        profilePars, var_resis = plasma_params
+
+        curr = trial_state[0]
+        psi = trial_state[1]
+        jCurr, _ = self.assign_currents(curr, profilePars)
+        ppsi = psi.reshape(-1) - jnp.dot(jCurr, self.NK.coil_green)
+
+        old_curr = old_state[0]
+        old_psi = old_state[1]
+        jCurr_old, _ = self.assign_currents(old_curr, profilePars)
+        old_ppsi = old_psi.reshape(-1) - jnp.dot(jCurr_old, self.NK.coil_green)
+
+        # 3. Jacobians w.r.t. curr and ppsi
+        Jacs, _ = jax.jacrev(
+            self.F_function_curr_full, argnums=(0, 1, 2, 3), has_aux=True
+        )(curr, ppsi, old_curr, old_ppsi, voltage_vec, plasma_params)
+        J22, J21, J22_old, J21_old = Jacs
+
+        _, vjp_gs = jax.vjp(lambda p: self.F_function_GS(curr, p, profilePars), ppsi)
+        _, vjp_gs_old = jax.vjp(
+            lambda p: self.F_function_GS(old_curr, p, profilePars), old_ppsi
+        )
+
+        # Solve for Lambda: This is the 'linear solve' step on the grid
+        # We solve (dG/dpsi)^T * lambda = J21 for each circuit equation
+        # def solve_adjoint(j21_row):
+        #     # This uses your existing linear solver/preconditioner
+        #     return solver.linear_solve_gs_transpose(vjp_gs, j21_row)
+        def op_vjp_gs(b_flat):
+            out_flat = vjp_gs(b_flat)[0]
+            return out_flat
+
+        def op_vjp_gs_old(b_flat):
+            out_flat = vjp_gs_old(b_flat)[0]
+            return out_flat
+
+        # def solve_with_gmres(b):
+        #     return jax.scipy.sparse.linalg.gmres(
+        #         op_vjp_gs, b, x0=b, restart=10, solve_method="incremental", atol=1e-6
+        #     )[0]
+        def solve_with_gmres(b):
+            return self.krylov_solver(op_vjp_gs, b)
+
+        def solve_with_gmres_old(b):
+            return self.krylov_solver(op_vjp_gs_old, b)
+
+        lambdas = jax.vmap(solve_with_gmres)(J21)
+        lambdas_old = jax.vmap(solve_with_gmres_old)(J21_old)
+
+        # Now compute Jpert = Λ @ (∂G/∂I) without forming ∂G/∂I.
+        # Using VJP wrt currents: (lam @ dG/dI) == (J^T lam)^T with J = dG/dI
+        _, vjp_I = jax.vjp(lambda c: self.F_function_GS(c, ppsi, profilePars), curr)
+        _, vjp_I_old = jax.vjp(
+            lambda c: self.F_function_GS(c, old_ppsi, profilePars), old_curr
+        )
+        # Each row i: row_i = J^T lam_i  (shape (n_curr,))
+        # Stack rows to get (n_curr, n_curr)
+        Jpert = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
+        Jpert_old = jax.vmap(lambda lam: vjp_I_old(lam)[0])(lambdas_old)
+
+        return J22 - Jpert, J22_old - Jpert_old
 
     # def F_function_psi(self, trial_plasma_psi, active_voltage_vec, rtol_NK):
     #     """

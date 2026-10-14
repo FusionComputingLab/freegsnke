@@ -1,9 +1,9 @@
+import equinox as eqx
 import jax
 import jax.numpy as jnp
-import equinox as eqx
-from jax.numpy.fft import rfft, irfft
+from jax.numpy.fft import irfft, rfft
 
-from .GSstaticsolver import Greens
+from .greens import Greens
 
 
 class Myy_handler(eqx.Module):
@@ -15,7 +15,7 @@ class Myy_handler(eqx.Module):
       - FFT(gg) at construction time (expensive)
     """
 
-    gg_fft: jax.Array        # (nR, nR, nZ) cached Fourier-domain kernels
+    gg_fft: jax.Array  # (nR, nR, nZ) cached Fourier-domain kernels
 
     def __init__(self, limiter_handler):
 
@@ -24,11 +24,10 @@ class Myy_handler(eqx.Module):
 
         nR = eqR.shape[0]
         nZ = eqZ.shape[1]
-        
+
         dz = eqZ[0, 1] - eqZ[0, 0]
         Z = dz * jnp.arange(nZ)
         R = eqR[:, 0]
-
 
         # Linear convolution length: L = 2*nZ - 1
         L = 2 * nZ - 1
@@ -39,9 +38,10 @@ class Myy_handler(eqx.Module):
             def build_col(j):
                 h = 2.0 * jnp.pi * Greens(R[i], Z, R[j], 0.0)  # shape (nZ,)
                 return h
-            return jax.vmap(build_col)(jnp.arange(nR))         # (nR, nZ)
 
-        h_full = jax.vmap(build_row)(jnp.arange(nR))            # (nR, nR, nZ)
+            return jax.vmap(build_col)(jnp.arange(nR))  # (nR, nZ)
+
+        h_full = jax.vmap(build_row)(jnp.arange(nR))  # (nR, nR, nZ)
 
         # 2) Build symmetric kernel g of length L for *linear* Toeplitz convolution:
         #    g[..., 0]   = h[..., 0]
@@ -66,26 +66,27 @@ class Myy_handler(eqx.Module):
         Output: Myy @ vec (same shape)
         """
 
-        nR, nZ = self.gg_fft.shape[1],self.gg_fft.shape[2]
+        nR, nZ = self.gg_fft.shape[1], self.gg_fft.shape[2]
         vec = vec.reshape(nR, nZ)
 
         # 1) Zero-pad vec along Z to length L
         L = 2 * nZ - 1
-        pad_width = L - nZ   # equals nZ - 1
-        vec_padded = jnp.pad(vec, ((0, 0), (0, pad_width)))   # (nR, L)
+        pad_width = L - nZ  # equals nZ - 1
+        vec_padded = jnp.pad(vec, ((0, 0), (0, pad_width)))  # (nR, L)
 
         # 2) rFFT of padded vec
-        vec_fft = rfft(vec_padded, axis=1)                    # (nR, L_fft)
+        vec_fft = rfft(vec_padded, axis=1)  # (nR, L_fft)
 
         # 3) Multiply in Fourier domain and sum over j
         def apply_row(i):
             # Broadcast gg_fft[i] (nR, L_fft) against vec_fft (nR, L_fft)
-            conv_fft = jnp.sum(self.gg_fft[i] * vec_fft, axis=0)   # (L_fft,)
+            conv_fft = jnp.sum(self.gg_fft[i] * vec_fft, axis=0)  # (L_fft,)
             # 4) irFFT back to length L and take first nZ samples (linear conv "valid" segment at the left)
-            y_full = irfft(conv_fft, n=L, axis=0)             # (L,)
-            return y_full[:nZ]                                 # (nZ,)
+            y_full = irfft(conv_fft, n=L, axis=0)  # (L,)
+            return y_full[:nZ]  # (nZ,)
 
-        return jax.vmap(apply_row)(jnp.arange(nR)).reshape(-1)             # (nR, nZ)
+        return jax.vmap(apply_row)(jnp.arange(nR)).reshape(-1)  # (nR, nZ)
+
 
 # import jax
 # import jax.numpy as jnp
@@ -174,7 +175,7 @@ class Myy_handler(eqx.Module):
 #             return jnp.real(ifft(summed_fft))
 
 #         return jax.vmap(apply_row)(jnp.arange(nr)).reshape(-1)
-    
+
 # import jax
 # import jax.numpy as jnp
 # import equinox as eqx
@@ -287,4 +288,3 @@ class Myy_handler(eqx.Module):
 
 #     def __call__(self, vec):
 #         return self.apply(vec)
-    

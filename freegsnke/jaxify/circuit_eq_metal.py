@@ -62,6 +62,8 @@ class metal_currents(eqx.Module):
         max_internal_timestep,
         full_timestep,
         selected_modes_mask=None,
+        mode_coupling_masks=None,
+        fixed_n_passive_modes=None,
         plasma_pts=None,
         coil_resist=None,
         coil_self_ind=None,
@@ -108,7 +110,9 @@ class metal_currents(eqx.Module):
                 n_active_coils=self.n_active_coils,
             )
             self.max_mode_frequency = max_mode_frequency
-            self.initialize_for_eig(selected_modes_mask=selected_modes_mask)
+            self.initialize_for_eig(
+                selected_modes_mask, mode_coupling_masks, verbose, fixed_n_passive_modes
+            )
 
         else:
             self.max_mode_frequency = 0.0
@@ -152,7 +156,128 @@ class metal_currents(eqx.Module):
             f"      {freq_only_number} selected with characteristic timescales larger than 'max_mode_frequency'"
         )
 
-    def initialize_for_eig(self, selected_modes_mask):
+    def make_selected_mode_mask(
+        self,
+        mode_coupling_masks: tuple[np.ndarray, np.ndarray] | None,
+        verbose: bool,
+        fixed_n_passive_modes: int | None = None,
+    ) -> None:
+        """
+        Build selection mask for vessel normal modes used in circuit equations.
+
+        This method selects which passive structure eigenmodes are included in the
+        reduced-order circuit model based on a frequency cutoff and optional
+        plasma-coupling criteria.
+
+        Active coil variables are always included. Passive vessel modes are selected
+        in one of two ways:
+
+        - if `fixed_n_passive_modes` is provided, retain exactly that many modes,
+          starting with the lowest-frequency (longest-timescale) modes;
+        - otherwise, apply `self.max_mode_frequency` and then, if provided, the
+          plasma-coupling inclusion and exclusion masks.
+
+        Coupling masks describe the plasma response at the equilibrium where they
+        were calculated. If the plasma is expected to move or change shape
+        substantially, the retained modes should be validated at representative
+        equilibria or selected using equilibrium-independent timescale criteria.
+
+        Parameters
+        ----------
+        mode_coupling_masks : tuple[np.ndarray, np.ndarray] or None
+            Optional pair of boolean masks used to:
+
+            - reintroduce strongly coupled modes
+            - remove weakly coupled modes
+
+            These masks are local to the equilibrium used to calculate them.
+        verbose : bool
+            If True, print diagnostic information about mode selection.
+        fixed_n_passive_modes : int or None, optional
+            If provided, retain exactly this many lowest-frequency passive modes.
+            `mode_coupling_masks` must be None in this mode.
+
+        Raises
+        ------
+        ValueError
+            If `fixed_n_passive_modes` is combined with `mode_coupling_masks`, or
+            lies outside the range zero to the number of passive modes.
+
+        Notes
+        -----
+        Updates the attributes `self.selected_modes_mask` and
+        `self.n_independent_vars`.
+        """
+        if fixed_n_passive_modes is not None:
+            if mode_coupling_masks is not None:
+                raise ValueError(
+                    "fixed_n_passive_modes cannot be combined with coupling masks."
+                )
+            n_passive_modes = self.n_coils - self.n_active_coils
+            if not 0 <= fixed_n_passive_modes <= n_passive_modes:
+                raise ValueError(
+                    "fixed_n_passive_modes must be between zero and the number "
+                    f"of passive modes ({n_passive_modes}); received "
+                    f"{fixed_n_passive_modes}."
+                )
+            selected_modes_mask = np.zeros(n_passive_modes, dtype=bool)
+            selected_modes_mask[:fixed_n_passive_modes] = True
+        else:
+            selected_modes_mask = self.normal_modes.w_passive < self.max_mode_frequency
+        freq_only_number = np.sum(selected_modes_mask)
+
+        # selected_modes_mask = [True,...,True, False,...,False]
+        # this includes the actives too
+        selected_modes_mask_1 = np.concatenate(
+            (np.ones(self.n_active_coils).astype(bool), selected_modes_mask)
+        )
+        if verbose:
+            print(f"   Active coils")
+            print(
+                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
+            )
+            print(f"   Passive structures")
+            if fixed_n_passive_modes is None:
+                print(f"      {freq_only_number} selected below 'max_mode_frequency'")
+            else:
+                print(
+                    f"      {freq_only_number} lowest-frequency "
+                    "(longest-timescale) modes selected"
+                )
+
+        if mode_coupling_masks is not None:
+            # reintroduce modes that couple strongly
+            selected_modes_mask_1 = (
+                selected_modes_mask_1 + mode_coupling_masks[0]
+            ).astype(bool)
+            freq_and_thresh_number = np.sum(selected_modes_mask_1)
+            if verbose:
+                print(
+                    f"      {freq_and_thresh_number - (freq_only_number + self.n_active_coils)} recovered that couple with the plasma more than 'threshold_dIy_dI'"
+                )
+
+            # exclude modes that do not couple enough
+            selected_modes_mask_1 = (
+                selected_modes_mask_1 * mode_coupling_masks[1]
+            ).astype(bool)
+            final_number = np.sum(selected_modes_mask_1)
+            if verbose:
+                print(
+                    f"      {freq_and_thresh_number - final_number} removed that couple with the plasma less than 'min_dIy_dI'"
+                )
+                print(
+                    f"      total selected = {final_number - self.n_active_coils} (out of {self.n_coils - self.n_active_coils})"
+                )
+                print(
+                    f"   Total number of modes = {final_number} ({self.n_active_coils} active coils + {final_number - self.n_active_coils} passive structures)"
+                )
+
+        self.selected_modes_mask = jnp.array(selected_modes_mask_1)
+        self.n_independent_vars = np.sum(self.selected_modes_mask)
+
+    def initialize_for_eig(
+        self, selected_modes_mask, mode_coupling_masks, verbose, fixed_n_passive_modes
+    ):
         """Initializes the metal currents object for the case where vessel
         eigenmodes are used.
 
@@ -162,28 +287,26 @@ class metal_currents(eqx.Module):
             Mask for the vessel normal modes to include in the circuit equation.
         """
         if selected_modes_mask is None:
-            self.make_selected_mode_mask_from_max_freq()
-        else:
-            # Make selected modes mask from provided mask
-            self.n_independent_vars = np.sum(selected_modes_mask)
-            self.selected_modes_mask = jnp.array(selected_modes_mask)
-            fix_n_vessel_modes = self.n_independent_vars - self.n_active_coils
-
-            print(f"   Active coils")
-            print(
-                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
+            # this is the case when mode_coupling_masks are used to build self.selected_modes_mask
+            self.make_selected_mode_mask(
+                mode_coupling_masks,
+                verbose,
+                fixed_n_passive_modes=fixed_n_passive_modes,
             )
-            print(f"   Passive structures")
-            print(f"      {fix_n_vessel_modes} selected using mask'")
-            print(
-                f"   Total number of modes = {self.n_independent_vars} ({self.n_active_coils} active coils + {fix_n_vessel_modes} passive structures)"
-            )
-
-        # Id = Pm1 I
-        # so to change base to truncated modes
-        # I = P Id
-        self.P = self.normal_modes.Pmatrix[:, self.selected_modes_mask]
-        self.Pm1 = self.normal_modes.Pmatrix_inverse[self.selected_modes_mask]
+            # Pmatrix is the full matrix that changes the basis in the current space
+            # from the normal modes Id (for diagonal) to the metal currents I:
+            # I = Pmatrix Id
+            # And also
+            # Id = Pmatrixm1 I
+            # Therefore, taking the truncation into account:
+            self.P = self.normal_modes.Pmatrix[:, self.selected_modes_mask]
+            self.Pm1 = self.normal_modes.Pmatrix_inverse[self.selected_modes_mask]
+        elif selected_modes_mask is False:
+            # this is to include ALL modes
+            self.selected_modes_mask = jnp.ones(self.n_coils).astype(bool)
+            self.n_independent_vars = np.sum(self.selected_modes_mask)
+            self.P = self.normal_modes.Pmatrix[:, self.selected_modes_mask]
+            self.Pm1 = self.normal_modes.Pmatrix_inverse[self.selected_modes_mask]
 
         # Equation is Lambda**(-1)Iddot + I = F
         # where Lambda is such that Lambda**(-1) = Rm1 M
@@ -462,27 +585,3 @@ class metal_currents(eqx.Module):
             greenm *= coils_dict[labelj]["multiplier"][np.newaxis, :]
             mey[j] = np.sum(greenm, axis=-1)
         return jnp.asarray(2 * jnp.pi * mey)
-
-    # def current_residual(self, Itpdt, Iddot, forcing_term):
-    #     """Calculates the residual of the circuit equation in normal modes.
-
-    #     $$\Lambda^{-1} \dot{I} + I - F = \text{residual}$$.
-
-    #     Parameters
-    #     ----------
-    #     Itpdt : np.ndarray
-    #         Currents at time t+dt.
-    #     Iddot : np.ndarray
-    #         Rate of change of currents at time t.
-    #     forcing_term : np.ndarray
-    #         Forcing term of circuit equation.
-
-    #     Returns
-    #     -------
-    #     residual : np.ndarray
-    #         Residual of circuit equation.
-    #     """
-    #     residual = np.dot(self.Lambdam1, Iddot)
-    #     residual += Itpdt
-    #     residual -= forcing_term
-    #     return residual

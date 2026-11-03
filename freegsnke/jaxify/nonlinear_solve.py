@@ -79,9 +79,7 @@ class nl_solver(eqx.Module):
     max_mode_frequency: float
     evol_metal_curr: eqx.Module
     n_metal_modes: int
-    # vessel_modes_greens: jax.Array
     init_state: tuple
-    # simplified_solver_J1: eqx.Module
     krylov_solver: eqx.Module
 
     def __init__(
@@ -99,7 +97,6 @@ class nl_solver(eqx.Module):
         blend_hatJ=0,
         max_mode_frequency=10**2.0,
         fix_n_vessel_modes=-1,
-        selected_modes_mask=None,
         threshold_dIy_dI=0.025,
         min_dIy_dI=0.01,
         mode_removal=True,
@@ -107,11 +104,9 @@ class nl_solver(eqx.Module):
         dIydI=None,
         dIydtheta=None,
         target_relative_tolerance_linearization=1e-8,
-        target_dIy=1e-3,
         force_core_mask_linearization=False,
-        l2_reg=1e-6,
-        collinearity_reg=1e-6,
         verbose=False,
+        mode_selection="coupling",
     ):
         """
         Initialize the nonlinear solver.
@@ -187,8 +182,6 @@ class nl_solver(eqx.Module):
         self.n_active_coils = eq.tokamak.n_active_coils
         self.n_coils = eq.tokamak.n_coils
         self.n_passive_coils = eq.tokamak.n_coils - eq.tokamak.n_active_coils
-        # self.coils_order = list(eq.tokamak.coils_dict.keys())
-        # self.currents_vec = np.zeros(self.n_coils + 1)
 
         # setting up reduced domain for plasma circuit eq.:
         self.limiter_handler = GSStaticSolver.limiter
@@ -208,7 +201,7 @@ class nl_solver(eqx.Module):
             fix_n_vessel_modes = self.n_passive_coils
 
         # check input eq and profiles are a GS solution
-        print("Checking that the provided 'eq' and 'profiles' are a GS solution...")
+        # print("Checking that the provided 'eq' and 'profiles' are a GS solution...")
 
         # storing the static solver
         self.NK = GSStaticSolver
@@ -216,10 +209,7 @@ class nl_solver(eqx.Module):
         # vessel_currents_vec is the vector of tokamak coil currents (the metal values, not the normal modes)
         # initial self.vessel_currents_vec values are taken from eq.tokamak
         # does not include plasma current
-        eq_currents = eq.tokamak.getCurrents()
-        vessel_currents_vec = jnp.array(
-            [eq_currents[key] for key in eq_currents.keys()]
-        )
+        vessel_currents_vec = jnp.array(eq.tokamak.getCurrentsVec())
 
         # init_psi = self.NK.solve(
         #     eq.psi(),
@@ -252,8 +242,9 @@ class nl_solver(eqx.Module):
         else:
             self.max_mode_frequency = max_mode_frequency
 
-        print("Instantiating nonlinear solver objects and selecting modes...")
+        print("Instantiating nonlinear solver objects...")
 
+        # use all points for plasma domain
         plasma_pts = jnp.concatenate(
             (
                 eq.R.reshape(-1)[:, jnp.newaxis],
@@ -263,26 +254,150 @@ class nl_solver(eqx.Module):
         )
 
         # handles the metal circuit eq, mode properties, and performs the vessel mode decomposition
+        trial_evol_metal_curr = metal_currents(
+            eq=eq,
+            flag_vessel_eig=1,
+            flag_plasma=1,
+            plasma_pts=plasma_pts,
+            max_mode_frequency=10**10.0,
+            selected_modes_mask=None,
+            max_internal_timestep=self.max_internal_timestep,
+            full_timestep=self.dt_step,
+            coil_resist=custom_coil_resist,
+            coil_self_ind=custom_self_ind,
+        )
+        trial_init_modal_currs = trial_evol_metal_curr.IvesseltoId(vessel_currents_vec)
+
+        print("Identifying mode selection criteria...")
+        if self.n_passive_coils > 0:
+            fixed_n_timescale_modes = None
+            if mode_selection == "timescale":
+                mode_coupling_masks = None
+                if fix_n_vessel_modes >= 0:
+                    fixed_n_timescale_modes = fix_n_vessel_modes
+                    print(
+                        "      'mode_selection=timescale' selected: retaining "
+                        f"the {fix_n_vessel_modes} lowest-frequency passive modes."
+                    )
+                else:
+                    print(
+                        "      'mode_selection=timescale' selected: retaining only "
+                        "passive modes below 'max_mode_frequency'."
+                    )
+                print("      Plasma-coupling metrics are not used for mode selection. ")
+            else:
+                # Coupling selection starts from the GS response norm. The
+                # frequency mask may also include slow modes in the threshold mode.
+                # Calculate dIydI using all metal modes
+                trial_dIydI = jax.jacfwd(self._calculate_init_Iy_GS, argnums=1)(
+                    trial_evol_metal_curr,
+                    trial_init_modal_currs,
+                    eq.psi(),
+                    profiles.init_params,
+                )
+                ndIydI = jnp.linalg.norm(trial_dIydI, axis=0)
+                ordered_ndIydI = jnp.sort(ndIydI[self.n_active_coils :])
+                strongest_coupling_vessel_mode = ordered_ndIydI[-1]
+
+            if mode_selection == "coupling" and fix_n_vessel_modes >= 0:
+                # select modes based on ndIydI up to fix_n_modes exactly
+                print(
+                    f"      'fix_n_vessel_modes' option selected --> passive structure modes that couple most to the strongest passive structure mode are being selected."
+                )
+
+                if fix_n_vessel_modes > 0:
+                    threshold_value = ordered_ndIydI[-fix_n_vessel_modes]
+                else:  # zero modes to be selected
+                    threshold_value = (
+                        strongest_coupling_vessel_mode * 1.1
+                    )  # scale up so no modes are selected
+
+                mode_coupling_mask_include = np.concatenate(
+                    (
+                        [True] * self.n_active_coils,
+                        ndIydI[self.n_active_coils :] >= threshold_value,
+                    )
+                )
+                mode_coupling_mask_exclude = np.concatenate(
+                    (
+                        [True] * self.n_active_coils,
+                        ndIydI[self.n_active_coils :] >= threshold_value,
+                    )
+                )
+
+            elif mode_selection == "coupling":
+                print(
+                    f"      'threshold_dIy_dI', 'min_dIy_dI', and 'max_mode_frequency' options selected --> passive structure modes are selected according to these thresholds."
+                )
+                # select modes based on ndIydI using values of threshold_dIy_dI
+                mode_coupling_mask_include = np.concatenate(
+                    (
+                        [True] * self.n_active_coils,
+                        ndIydI[self.n_active_coils :]
+                        >= threshold_dIy_dI * strongest_coupling_vessel_mode,
+                    )
+                )
+                # exclude all modes that couple less than min_dIy_dI
+                mode_coupling_mask_exclude = np.concatenate(
+                    (
+                        [True] * self.n_active_coils,
+                        ndIydI[self.n_active_coils :]
+                        >= min_dIy_dI * strongest_coupling_vessel_mode,
+                    )
+                )
+            if mode_selection == "coupling":
+                mode_coupling_masks = (
+                    mode_coupling_mask_include,
+                    mode_coupling_mask_exclude,
+                )
+        else:
+            print("      no passive modes present!")
+
+            # only active coils selected
+            mode_coupling_mask_include = [True] * self.n_active_coils
+
+            # exclude all modes that couple less than min_dIy_dI
+            mode_coupling_mask_exclude = mode_coupling_mask_include
+
+            # set mode removal to false
+            mode_removal = False
+
+            mode_coupling_masks = None
+            fixed_n_timescale_modes = None
+
+        print("-----")
+
+        print(f"Initial mode selection:")
+
+        # enact the mode selection
         self.evol_metal_curr = metal_currents(
             eq=eq,
             flag_vessel_eig=1,
             flag_plasma=1,
             plasma_pts=plasma_pts,
             max_mode_frequency=self.max_mode_frequency,
-            selected_modes_mask=selected_modes_mask,
+            selected_modes_mask=None,
+            mode_coupling_masks=mode_coupling_masks,
+            verbose=(mode_selection == "timescale" or fix_n_vessel_modes < 0),
+            fixed_n_passive_modes=fixed_n_timescale_modes,
             max_internal_timestep=self.max_internal_timestep,
             full_timestep=self.dt_step,
             coil_resist=custom_coil_resist,
             coil_self_ind=custom_self_ind,
         )
-        self.n_metal_modes = self.evol_metal_curr.n_independent_vars
 
-        # prepare the vectorised green functions of the vessel modes
-        # self.vessel_modes_greens = (
-        #     self.evol_metal_curr.normal_modes.normal_modes_greens(eq._vgreen)
-        # )
-        # build full vector of vessel mode currents
-        # self.build_current_vec(eq, profiles)
+        if mode_selection == "coupling" and fix_n_vessel_modes >= 0:
+            print(f"   Active coils")
+            print(
+                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
+            )
+            print(f"   Passive structures")
+            print(f"      {fix_n_vessel_modes} selected using 'fix_n_vessel_modes'")
+            print(
+                f"   Total number of modes = {self.evol_metal_curr.n_independent_vars} ({self.n_active_coils} active coils + {fix_n_vessel_modes} passive structures)"
+            )
+        print("-----")
+        self.n_metal_modes = self.evol_metal_curr.n_independent_vars
 
         print("done.")
         print("-----")
@@ -320,6 +435,22 @@ class nl_solver(eqx.Module):
 
         print("-----")
 
+    def _calculate_init_Iy_GS(self, metals_object, Id, trial_psi, jProfilePars):
+
+        Ivessel = metals_object.IdtoIvessel(Id)
+        init_psi = self.NK.solve(
+            trial_psi,
+            jProfilePars,
+            Ivessel,
+            target_relative_tolerance=1e-8,
+            verbose=False,
+            max_solving_iterations=100,
+        )
+
+        Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, init_psi))
+
+        return Iy
+
     def set_plasma_resistivity(self, plasma_resistivity):
         """
         Set the resistivity of the plasma and update the corresponding diagonal
@@ -346,34 +477,6 @@ class nl_solver(eqx.Module):
             self.eqR * (2 * jnp.pi / self.dRdZ) * self.plasma_resistivity
         )
         self.plasma_resistance_1d = plasma_resistance_matrix.reshape(-1)
-
-    def build_current_vec(self, eq, profiles):
-        """
-        Constructs the vector of currents for the dynamics solver.
-
-        The vector `self.init_currents_vec` includes, in order:
-        - Active coil currents
-        - Selected vessel normal mode currents
-        - Total plasma current normalized by `plasma_norm_factor`
-
-        Parameters
-        ----------
-        eq : FreeGSNKE equilibrium object
-            The equilibrium used to extract all metal currents before any mode truncation.
-        profiles : FreeGS4E profiles object
-            Profiles of the initial equilibrium. Used to extract the total plasma current.
-        """
-
-        # gets metal currents, note these are before mode truncation!
-        self.get_vessel_currents(eq)
-
-        # transforms in normal modes (including truncation)
-        self.currents_vec[: self.n_metal_modes] = self.evol_metal_curr.IvesseltoId(
-            Ivessel=self.vessel_currents_vec
-        )
-
-        # extracts total plasma current value
-        self.currents_vec[-1] = profiles.Ip / self.plasma_norm_factor
 
     def assign_currents(self, currents_vec, profilePars):
         """
@@ -480,336 +583,6 @@ class nl_solver(eqx.Module):
         )
 
         return Jacs, hatIy
-
-    @jax.jit
-    def build_linearization2(self, currents, plasma_psi, profilePars):
-
-        (dIydIe_noGS, dIydpsi_noGS, dIydtheta_noGS), hatIy = jax.jacfwd(
-            self.calculate_Iy_noGS, argnums=(0, 1, 2), has_aux=True
-        )(currents, plasma_psi, profilePars)
-
-        # Compute VJPs for the implicit Grad-Shafranov operator
-        _, vjp_gs = jax.vjp(
-            lambda p: self.F_function_GS(currents, p, profilePars), plasma_psi
-        )
-        _, vjp_I = jax.vjp(
-            lambda c: self.F_function_GS(c, plasma_psi, profilePars), currents
-        )
-        _, vjp_pars = jax.vjp(
-            lambda pars: self.F_function_GS(currents, plasma_psi, pars), profilePars
-        )
-
-        # Adjoint linear solve: Solve (dG/dpsi)^T * lambda = dIydpsi_noGS
-        # x0 set to zero vector (x0=None) for stable Krylov subspace initialization
-        def solve_adjoint_row(b):
-            lam, _ = jax.scipy.sparse.linalg.gmres(
-                lambda x: vjp_gs(x)[0],
-                b,
-                x0=b,
-                restart=10,
-                solve_method="incremental",
-                atol=1e-6,
-            )
-            return lam
-
-        # Solve adjoint system across all RHS rows
-        lambdas = jax.vmap(solve_adjoint_row)(dIydpsi_noGS)
-
-        # Map lambdas through parameter VJPs to compute Schur complement additions
-        J_Ie = jax.vmap(lambda lam: vjp_I(lam)[0])(lambdas)
-        J_pars = jax.vmap(lambda lam: vjp_pars(lam)[0])(lambdas)
-
-        dIydIe = dIydIe_noGS - J_Ie
-        dIydtheta = dIydtheta_noGS - J_pars
-
-        return (dIydIe, dIydtheta), hatIy
-
-    @jax.jit
-    def build_linearization3(self, currents, plasma_psi, profilePars):
-        (dIydIe_noGS, dIydtheta_noGS), hatIy = jax.jacfwd(
-            self.calculate_Iy_noGS, argnums=(0, 2), has_aux=True
-        )(currents, plasma_psi, profilePars)
-
-        nIe = currents.size
-        nTheta = profilePars.size
-
-        # ==========================================================
-        # Gψ operator
-        # ==========================================================
-        # _, vjp_gs = jax.vjp(
-        #     lambda p: self.F_function_GS(currents, p, profilePars),
-        #     plasma_psi,
-        # )
-
-        # _, Gpsi = jax.linearize(
-        #     lambda p: self.F_function_GS(currents, p, profilePars),
-        #     plasma_psi,
-        # )
-        _, Gpsi = jax.linearize(
-            lambda psi: self.F_function_GS(
-                currents,
-                psi,
-                profilePars,
-            ),
-            plasma_psi,
-        )
-
-        # key = jax.random.PRNGKey(0)
-        # x = jax.random.normal(key, plasma_psi.shape)
-        # y = jax.random.normal(key, plasma_psi.shape)
-        # lhs = jnp.vdot(y, Gpsi(x))
-        # rhs = jnp.vdot(vjp_gs(y)[0], x)
-        # print(lhs)
-        # print(rhs)
-        # print(abs(lhs-rhs))
-        # ==========================================================
-        # Iyψ operator
-        # ==========================================================
-
-        _, Iypsi = jax.linearize(
-            lambda psi: self.calculate_Iy_noGS(
-                currents,
-                psi,
-                profilePars,
-            )[0],
-            plasma_psi,
-        )
-
-        # ==========================================================
-        # Current sensitivities
-        # ==========================================================
-
-        current_basis = jnp.eye(nIe)
-
-        def current_direction(v):
-
-            # RHS = -(dG/dIe)v
-            _, rhs = jax.jvp(
-                lambda Ie: self.F_function_GS(
-                    Ie,
-                    plasma_psi,
-                    profilePars,
-                ),
-                (currents,),
-                (v,),
-            )
-
-            # dpsi, _ = jax.scipy.sparse.linalg.gmres(
-            #     Gpsi,
-            #     -rhs,
-            #     restart=10,
-            #     solve_method="incremental",
-            #     atol=1e-6,
-            # )
-            dpsi = self.NK.krylov_solver(Gpsi, -rhs)
-
-            # implicit term
-            implicit = Iypsi(dpsi)
-
-            # explicit term
-            _, explicit = jax.jvp(
-                lambda Ie: self.calculate_Iy_noGS(
-                    Ie,
-                    plasma_psi,
-                    profilePars,
-                )[0],
-                (currents,),
-                (v,),
-            )
-
-            # jax.debug.print("v shape {}", v.shape)
-            # jax.debug.print("rhs shape {}", rhs.shape)
-            # jax.debug.print("dpsi shape {}", dpsi.shape)
-
-            return implicit + explicit
-
-        dIy_dIe = jax.vmap(current_direction)(current_basis)
-
-        # ==========================================================
-        # Profile parameter sensitivities
-        # ==========================================================
-
-        theta_basis = jnp.eye(nTheta)
-
-        def theta_direction(v):
-
-            _, rhs = jax.jvp(
-                lambda pars: self.F_function_GS(
-                    currents,
-                    plasma_psi,
-                    pars,
-                ),
-                (profilePars,),
-                (v,),
-            )
-
-            # dpsi, _ = jax.scipy.sparse.linalg.gmres(
-            #     Gpsi,
-            #     -rhs,
-            #     restart=10,
-            #     solve_method="incremental",
-            #     atol=1e-6,
-            # )
-            dpsi = self.NK.krylov_solver(Gpsi, -rhs)
-
-            implicit = Iypsi(dpsi)
-
-            _, explicit = jax.jvp(
-                lambda pars: self.calculate_Iy_noGS(
-                    currents,
-                    plasma_psi,
-                    pars,
-                )[0],
-                (profilePars,),
-                (v,),
-            )
-
-            return implicit + explicit
-
-        dIy_dTheta = jax.vmap(theta_direction)(theta_basis)
-
-        # ----------------------------------------------------------
-        # Shapes:
-        #
-        # dIy_dIe    : (nIe, nIy)
-        # dIy_dTheta : (nTheta, nIy)
-        #
-        # transpose if you want:
-        #
-        # (nIy, nIe)
-        # (nIy, nTheta)
-        # ----------------------------------------------------------
-
-        return (
-            dIy_dIe.T,
-            dIy_dTheta.T,
-        ), hatIy
-
-    # def make_blended_hatIy_(self, hatIy1, blend):
-    #     """
-    #     Produces a weighted average of the current plasma distribution at time t
-    #     (`self.hatIy`) and a guess for the distribution at time t+dt (`hatIy1`).
-
-    #     Parameters
-    #     ----------
-    #     hatIy1 : np.array
-    #         Guess for the normalized plasma current distribution at time t+dt.
-    #         Must sum to 1. Only covers the reduced plasma domain.
-    #     blend : float
-    #         Weighting factor between 0 and 1.
-    #         - blend=0 → only uses hatIy1
-    #         - blend=1 → only uses hatIy (current time)
-
-    #     Side Effects
-    #     ------------
-    #     - Sets `self.blended_hatIy` to the weighted combination:
-    #         blended_hatIy = (1 - blend) * hatIy1 + blend * self.hatIy
-    #     """
-
-    #     self.blended_hatIy = (1 - blend) * hatIy1 + blend * self.hatIy
-
-    def currents_from_hatIy(self, hatIy1, hatIy0, active_voltage_vec):
-        """
-        Computes the full set of currents at time t+dt from a guess of the normalized plasma current distribution,
-        using the simplified circuit solver.
-
-        Parameters
-        ----------
-        hatIy1 : np.array
-            Guess for the normalized plasma current distribution at time t+dt (sum=1, reduced plasma domain).
-        active_voltage_vec : np.array
-            Voltages applied to the active coils between t and t+dt.
-
-        Returns
-        -------
-        np.array
-            Full current vector at t+dt, matching the format of self.currents_vec.
-
-        Workflow
-        --------
-        1. Computes a blended plasma distribution using `make_blended_hatIy`.
-        2. Computes `Myy_hatIy_left = self.handleMyy.dot(blended_hatIy)`.
-        3. Calls `self.simplified_solver_J1.stepper` to solve for all currents, given the blended distribution
-        and applied coil voltages.
-        """
-        # self.make_blended_hatIy(hatIy1)
-        Myy_hatIy_left = self.handleMyy.dot(hatIy1)
-        current_from_hatIy = self.simplified_solver_J1.stepper(
-            It=self.currents_vec,
-            hatIy_left=hatIy1,
-            hatIy_0=hatIy0,
-            hatIy_1=hatIy1,
-            active_voltage_vec=active_voltage_vec,
-            Myy_hatIy_left=Myy_hatIy_left,
-        )
-        return current_from_hatIy
-
-    # def hatIy1_iterative_cycle(self, hatIy1, active_voltage_vec, rtol_NK):
-    #     """
-    #     Performs one iteration of the cycle:
-    #     1. Uses a guessed plasma current distribution at t+dt (`hatIy1`) to compute all currents.
-    #     2. Solves the static Grad-Shafranov (GS) problem to find the resulting plasma flux and updated plasma current distribution.
-
-    #     Parameters
-    #     ----------
-    #     hatIy1 : np.array
-    #         Guess for the normalized plasma current distribution at t+dt.
-    #         Must sum to 1 (reduced plasma domain only).
-    #     active_voltage_vec : np.array
-    #         Voltages applied to the active coils between t and t+dt.
-    #     rtol_NK : float
-    #         Relative tolerance for the static GS solver.
-    #     """
-    #     current_from_hatIy = self.currents_from_hatIy(hatIy1, active_voltage_vec)
-    #     self.assign_currents_solve_GS(currents_vec=current_from_hatIy, rtol_NK=rtol_NK)
-
-    # def calculate_hatIy(self, trial_currents, plasma_psi):
-    #     """
-    #     Computes the normalized plasma current distribution (hatIy) corresponding
-    #     to a given set of currents and plasma flux.
-
-    #     Parameters
-    #     ----------
-    #     trial_currents : np.array
-    #         Full vector of currents (active coils, vessel modes, plasma current).
-    #     plasma_psi : np.array
-    #         Plasma flux on the full grid (2D array).
-
-    #     Returns
-    #     -------
-    #     np.array
-    #         Normalized plasma current distribution on the reduced domain.
-    #     """
-    #     self.assign_currents(trial_currents, profiles=self.profiles2, eq=self.eq2)
-    #     self.tokamak_psi = self.eq2.tokamak.getPsitokamak(vgreen=self.eq2._vgreen)
-    #     jtor_ = self.profiles2.Jtor(self.eqR, self.eqZ, self.tokamak_psi + plasma_psi)
-    #     hat_Iy1 = self.limiter_handler.hat_Iy_from_jtor(jtor_)
-    #     return hat_Iy1
-
-    # def calculate_hatIy_GS(self, trial_currents, rtol_NK, record_for_updates=False):
-    #     """
-    #     Computes the normalized plasma current distribution (hatIy) corresponding
-    #     to a given set of currents by **solving the static Grad-Shafranov problem**.
-
-    #     Parameters
-    #     ----------
-    #     trial_currents : np.array
-    #         Full vector of currents (active coils, vessel modes, plasma current).
-    #     rtol_NK : float
-    #         Relative tolerance for the static GS solver.
-    #     record_for_updates : bool, optional
-    #         If True, records auxiliary updates (not always needed).
-
-    #     Returns
-    #     -------
-    #     np.array
-    #         Normalized plasma current distribution on the reduced plasma domain.
-    #     """
-    #     self.assign_currents_solve_GS(
-    #         trial_currents, rtol_NK=rtol_NK, record_for_updates=record_for_updates
-    #     )
-    #     hatIy1 = self.limiter_handler.hat_Iy_from_jtor(self.profiles2.jtor)
-    #     return hatIy1
 
     @jax.jit
     def F_function_GS(self, trial_currents, trial_ppsi, profilePars):
@@ -957,82 +730,6 @@ class nl_solver(eqx.Module):
         resid = jnp.concatenate([resid_psi, resid_curr])
 
         return resid
-
-    @jax.jit
-    def F_function_curr_it(
-        self, trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
-    ):
-        profilePars, var_resis = plasma_params
-
-        jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
-
-        # Calculate hatIy from psi
-        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        nr, nz = old_state[1].shape
-        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr, nz))
-        jtor = self.NK.jtor(profileParsIp, trial_psi)
-        Iy = self.limiter_handler.Iy_from_jtor(jtor)
-        hatIy = self.limiter_handler.normalize_sum(Iy)
-
-        Iy0 = old_state[2]
-        hatIy0 = self.limiter_handler.normalize_sum(Iy0)
-        Myy_hatIy_left = self.handleMyy(hatIy)
-        iterated_currs = self.simplified_solver_J1.stepper(
-            var_resis,
-            It=old_state[0],
-            hatIy_left=hatIy,
-            hatIy_0=hatIy0,
-            hatIy_1=hatIy,
-            active_voltage_vec=active_voltage_vec,
-            Myy_hatIy_left=Myy_hatIy_left,
-        )
-
-        current_res = iterated_currs - trial_currents
-
-        return current_res, Iy
-
-    def F_function_psi_it(
-        self, trial_currents, trial_ppsi, old_state, active_voltage_vec, plasma_params
-    ):
-
-        profilePars, var_resis = plasma_params
-        jCurr, profileParsIp = self.assign_currents(trial_currents, profilePars)
-
-        # Calculate hatIy from psi
-        trial_tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        nr, nz = old_state[1].shape
-        trial_psi = (trial_tpsi + trial_ppsi).reshape((nr, nz))
-        jtor = self.NK.jtor(profileParsIp, trial_psi)
-        Iy = self.limiter_handler.Iy_from_jtor(jtor)
-        hatIy = self.limiter_handler.normalize_sum(Iy)
-
-        Iy0 = old_state[2]
-        hatIy0 = self.limiter_handler.normalize_sum(Iy0)
-        Myy_hatIy_left = self.handleMyy(hatIy)
-        iterated_currs = self.simplified_solver_J1.stepper(
-            var_resis,
-            It=old_state[0],
-            hatIy_left=hatIy,
-            hatIy_0=hatIy0,
-            hatIy_1=hatIy,
-            active_voltage_vec=active_voltage_vec,
-            Myy_hatIy_left=Myy_hatIy_left,
-        )
-
-        # Get new GS solution corresponding to trial currents
-        jCurr, jProfilePars = self.assign_currents(iterated_currs, profilePars)
-        tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        psi = self.NK.solve(
-            old_state[1],
-            jProfilePars,
-            jCurr,
-            target_relative_tolerance=1e-6,
-            verbose=False,
-            max_solving_iterations=20,
-        )
-        iterated_ppsi = psi.reshape(-1) - tpsi
-
-        return iterated_ppsi - trial_ppsi
 
     def F_reduced_curr_GS(
         self, trial_currents, old_state, active_voltage_vec, plasma_params, rtol_GS
@@ -1261,203 +958,6 @@ class nl_solver(eqx.Module):
 
         return J22 - Jpert, J22_old - Jpert_old
 
-    # def F_function_psi(self, trial_plasma_psi, active_voltage_vec, rtol_NK):
-    #     """
-    #     Evaluates the residual of the full non-linear plasma + circuit system
-    #     for a given guess of currents at time t+dt, solving the plasma flux
-    #     self-consistently via the static Grad-Shafranov (GS) problem.
-
-    #     Unlike `F_function_curr`, the plasma flux is not imposed but computed
-    #     from the trial currents. The residual is defined as the difference
-    #     between the currents predicted by the simplified circuit equations
-    #     (given the resulting plasma distribution) and the input trial currents.
-    #     A zero residual indicates that the trial currents form a self-consistent
-    #     solution of the full non-linear system, including the plasma response.
-
-    #     Iteration steps:
-    #     1. Compute the plasma flux corresponding to `trial_currents` by solving the static GS problem.
-    #     2. Compute the normalized plasma current distribution `hatIy1` from
-    #     the combination of trial currents and computed plasma flux.
-    #     3. Compute iterated currents from the simplified circuit equations using `hatIy1`.
-    #     4. Residual: `residual = iterated_currents - trial_currents`.
-
-    #     Parameters
-    #     ----------
-    #     trial_currents : np.ndarray
-    #         Vector of current values at time t+dt. Format matches `self.currents_vec`,
-    #         typically including active coil currents, vessel mode currents, and total
-    #         plasma current (normalized by `plasma_norm_factor`).
-
-    #     active_voltage_vec : np.ndarray
-    #         Vector of voltages applied to the active coils over the timestep.
-
-    #     rtol_NK : float
-    #         Relative tolerance to be used in the static GS solver for the plasma flux.
-
-    #     Returns
-    #     -------
-    #     np.ndarray
-    #         Residual vector of currents, same format as `self.currents_vec`.
-    #         Zero residual indicates a self-consistent solution of the plasma + circuit system.
-    #     """
-    #     jtor_ = self.profiles2.Jtor(
-    #         self.eqR,
-    #         self.eqZ,
-    #         (self.tokamak_psi + trial_plasma_psi).reshape(self.nx, self.ny),
-    #     )
-    #     hatIy1 = self.limiter_handler.hat_Iy_from_jtor(jtor_)
-    #     self.hatIy1_iterative_cycle(
-    #         hatIy1=hatIy1, active_voltage_vec=active_voltage_vec, rtol_NK=rtol_NK
-    #     )
-    #     psi_residual = self.eq2.plasma_psi.reshape(-1) - trial_plasma_psi
-    #     return psi_residual
-
-    # def calculate_rel_tolerance_currents(self, current_residual, curr_eps):
-    #     """
-    #     Computes the relative residual of the current update compared to the
-    #     actual step taken in the currents. This quantifies the convergence
-    #     of the timestepper by comparing the residual to the magnitude of the
-    #     current change.
-
-    #     The relative residual is defined as:
-
-    #         relative_residual_i = |current_residual_i / max(|ΔI_i|, curr_eps)|
-
-    #     where ΔI_i = trial_currents_i - currents_vec_m1_i, and `curr_eps` prevents
-    #     division by very small steps.
-
-    #     Parameters
-    #     ----------
-    #     current_residual : np.ndarray
-    #         Residual of the current values at the current timestep. Same format
-    #         as `self.currents_vec`.
-
-    #     curr_eps : float
-    #         Minimum allowable step size in the currents. Used to avoid
-    #         artificially large relative residuals when the step is very small.
-
-    #     Returns
-    #     -------
-    #     np.ndarray
-    #         Relative residual of the current update. Same format as `self.currents_vec`.
-    #         Values close to 0 indicate good convergence of the timestep.
-    #     """
-    #     curr_step = abs(self.trial_currents - self.currents_vec_m1)
-    #     self.curr_step = np.where(curr_step > curr_eps, curr_step, curr_eps)
-    #     rel_curr_res = abs(current_residual / self.curr_step)
-    #     return rel_curr_res
-
-    # def calculate_rel_tolerance_GS(self, trial_plasma_psi, a_res_GS=None):
-    #     """
-    #     Computes the relative residual of the plasma flux for the static Grad-Shafranov (GS)
-    #     problem, comparing the GS residual to the actual change in plasma flux due to dynamics.
-    #     This metric quantifies the convergence of the timestepper for the plasma flux update.
-
-    #     The relative residual is defined as:
-
-    #         r_res_GS = max(|GS_residual|) / max(|Δpsi|)
-
-    #     where Δpsi = psi(t+dt) - psi(t). If the GS residual `a_res_GS` is not provided,
-    #     it is computed internally using the static GS solver.
-
-    #     Parameters
-    #     ----------
-    #     trial_plasma_psi : np.ndarray
-    #         Plasma flux at the current timestep, psi(t+dt), shape (nx, ny).
-
-    #     a_res_GS : np.ndarray, optional
-    #         Residual of the static GS problem at t+dt. If None, it will be calculated
-    #         internally. Shape should match the flattened plasma flux.
-
-    #     Returns
-    #     -------
-    #     float
-    #         Relative plasma flux residual. Values close to 0 indicate good convergence
-    #         of the plasma flux update.
-    #     """
-    #     plasma_psi_step = trial_plasma_psi - self.eq1.plasma_psi
-    #     self.d_plasma_psi_step = np.amax(plasma_psi_step) - np.amin(plasma_psi_step)
-
-    #     if a_res_GS is None:
-    #         a_res_GS = self.NK.F_function(
-    #             trial_plasma_psi.reshape(-1),
-    #             self.tokamak_psi.reshape(-1),
-    #             self.profiles2,
-    #         )
-    #     a_res_GS = np.amax(abs(a_res_GS))
-
-    #     r_res_GS = a_res_GS / self.d_plasma_psi_step
-    #     return r_res_GS
-
-    # def check_and_change_profiles(self, profiles_parameters=None):
-    #     """
-    #     Updates the plasma current profile parameters at time t+dt if new values are provided.
-
-    #     This method checks whether a dictionary of new profile parameters is supplied.
-    #     If so, it updates both the evolving equilibrium profiles (`self.profiles1`)
-    #     and the auxiliary profiles (`self.profiles2`) accordingly.
-    #     For profiles of type "Lao85", the internal profile initialization routine is called
-    #     after updating the parameters. A flag is set to indicate that a change occurred.
-
-    #     Parameters
-    #     ----------
-    #     profiles_parameters : dict or None, optional
-    #         Dictionary of profile parameters to update. Keys and values should match the
-    #         attributes of the profile object (see `get_profiles_values` for structure).
-    #         If None, no changes are made and the profiles remain unchanged.
-
-    #     Notes
-    #     -----
-    #     - Sets `self.profiles_change_flag = 1` if parameters are updated, otherwise 0.
-    #     - Both the main (`profiles1`) and auxiliary (`profiles2`) profiles are updated
-    #     to ensure consistency during timestep calculations.
-    #     """
-    #     self.profiles_change_flag = 0
-
-    #     if profiles_parameters is not None:
-    #         for par in profiles_parameters:
-    #             setattr(self.profiles1, par, profiles_parameters[par])
-    #             setattr(self.profiles2, par, profiles_parameters[par])
-    #         if self.profiles_type == "Lao85":
-    #             self.profiles1.initialize_profile()
-    #             self.profiles2.initialize_profile()
-    #         self.profiles_change_flag = 1
-
-    # def check_and_change_active_coil_resistances(self, active_coil_resistances):
-    #     """
-    #     Checks if new active coil resistances are provided and updates them if needed.
-
-    #     This method compares the input array of active coil resistances with the current
-    #     resistances stored in `self.evol_metal_curr`. If the input is different, it resets
-    #     the resistances, updates the solvers accordingly, and prints the new coil resistances.
-
-    #     Parameters
-    #     ----------
-    #     active_coil_resistances : np.array or None
-    #         Array of new resistances for the active coils. If None, no changes are made.
-
-    #     Notes
-    #     -----
-    #     - If the input resistances are identical to the current ones, the method does nothing.
-    #     - When resistances are updated, `self.set_solvers()` is called to ensure the
-    #     solvers reflect the new electrical properties.
-    #     - The updated resistances are printed for confirmation.
-    #     """
-
-    #     if active_coil_resistances is None:
-    #         return
-    #     else:
-    #         if np.array_equal(
-    #             active_coil_resistances, self.evol_metal_curr.active_coil_resistances
-    #         ):
-    #             return
-    #         else:
-    #             self.evol_metal_curr.reset_active_coil_resistances(
-    #                 active_coil_resistances
-    #             )
-    #             self.set_solvers()
-    #             print(self.evol_metal_curr.coil_resist)
-
     def nlstepper(
         self,
         active_voltage_vec,
@@ -1555,17 +1055,6 @@ class nl_solver(eqx.Module):
 
                 # # Try a conservative damped step
                 candidate_curr = trial_curr + 0.1 * direction
-                # candidate_resid, candidate_state = self.F_function_curr_GS(
-                #     candidate_curr, old_state, active_voltage_vec, profile_parameters, tol_GS
-                # )
-                # candidate_err = float(jnp.linalg.norm(candidate_resid))
-                # candidate_state = self.nlstepper2(
-                #     active_voltage_vec,
-                #     init_state,
-                #     old_state,
-                #     profile_parameters,
-                #     max_solving_iterations=1,
-                # )
                 candidate_curr = candidate_state[0]
                 candidate_resid, candidate_state = self.F_function_curr_GS(
                     candidate_curr,
@@ -1632,262 +1121,6 @@ class nl_solver(eqx.Module):
 
         new_Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, new_psi))
         return (new_curr, new_psi, new_Iy), Jac
-
-    def nlstepper2(
-        self,
-        active_voltage_vec,
-        trial_state,
-        old_state,
-        profile_parameters,
-        tol_curr=1e-3,
-        tol_GS=1e-8,
-        max_solving_iterations=10,
-        verbose=1,
-    ):
-
-        trial_curr, trial_psi, _ = trial_state
-        profilePars, new_resis = profile_parameters
-        jCurr, jProfilePars = self.assign_currents(trial_curr, profilePars)
-        tpsi = jnp.dot(jCurr, self.NK.coil_green)
-        trial_ppsi = trial_psi.reshape(-1) - tpsi
-
-        iterations = 0
-
-        # --- Initial residual (common to both methods) ---
-        resid_curr, _ = self.F_function_curr_it(
-            trial_curr, trial_ppsi, old_state, active_voltage_vec, profile_parameters
-        )
-        err_curr = jnp.linalg.norm(resid_curr) / jnp.linalg.norm(trial_curr)
-
-        if verbose:
-            print(f"Initial residual = {err_curr:.3e}")
-
-        while iterations < max_solving_iterations:
-
-            # update plasma flux if trial_currents and plasma_flux exceedingly far from GS solution
-            # Get new GS solution corresponding to trial currents
-            print("Update psi...")
-            jCurr, jProfilePars = self.assign_currents(trial_curr, profilePars)
-            tpsi = jnp.dot(jCurr, self.NK.coil_green)
-            psi = self.NK.solve(
-                trial_psi,
-                jProfilePars,
-                jCurr,
-                target_relative_tolerance=tol_GS,
-                verbose=False,
-                max_solving_iterations=20,
-            )
-            trial_ppsi = psi.reshape(-1) - tpsi
-
-            def Ffunc_psi(x):
-                return self.F_function_psi_it(
-                    trial_curr, x, old_state, active_voltage_vec, profile_parameters
-                )
-
-            print("Arnoldi on Psi...")
-            res_psi = Ffunc_psi(trial_ppsi)
-            update_psi, _ = nk_solver.Arnoldi_iteration(
-                x0=trial_ppsi,  # trial_current expansion point
-                dx=res_psi,  # first vector for current basis
-                R0=res_psi,  # circuit eq. residual at trial_current expansion point: Fresidual(trial_current)
-                F_function=Ffunc_psi,
-                step_size=2.0,
-                scaling_with_n=0.0,
-                target_relative_unexplained_residual=0.5,
-                max_n_directions=3,  # max number of basis vectors (must be less than number of modes + 1)
-                clip=5,
-            )
-
-            trial_ppsi = trial_ppsi + update_psi
-
-            def Ffunc_curr(x):
-                return self.F_function_curr_it(
-                    x, trial_ppsi, old_state, active_voltage_vec, profile_parameters
-                )[0]
-
-            print("Arnoldi on Currs...")
-            res_curr = Ffunc_curr(trial_curr)
-            Jac_curr = jax.jacfwd(Ffunc_curr)(trial_curr)
-            update_curr = jnp.linalg.solve(Jac_curr, -res_curr)
-            # update_curr, _ = nk_solver.Arnoldi_iteration(
-            #                     x0=trial_curr, #trial_current expansion point
-            #                     dx=res_curr, #first vector for current basis
-            #                     R0=res_curr, #circuit eq. residual at trial_current expansion point: Fresidual(trial_current)
-            #                     F_function=Ffunc_curr,
-            #                     step_size=2.0,
-            #                     scaling_with_n=0.0,
-            #                     target_relative_unexplained_residual=0.5,
-            #                     max_n_directions=3, # max number of basis vectors (must be less than number of modes + 1)
-            #                     clip=5,
-            #                     )
-
-            trial_curr = trial_curr + update_curr
-
-            print("Check residuals...")
-            res_curr = Ffunc_curr(trial_curr)
-            err_curr = jnp.linalg.norm(res_curr) / jnp.linalg.norm(trial_curr)
-
-            res_psi = Ffunc_psi(trial_ppsi)
-            err_psi = jnp.linalg.norm(res_psi) / jnp.linalg.norm(trial_ppsi)
-
-            iterations += 1
-            print(
-                f"\nIteration {iterations}, residual_curr {err_curr:.3e}, residual_psi {err_psi:.3e}"
-            )
-
-            if (err_curr < 1e-5) and (err_psi < 1e-5):
-                break
-
-        # Final state:
-        print("Update final state...")
-        new_curr = trial_curr
-        new_psi, jProfilePars = self.assign_currents_solve_GS(
-            new_curr, old_state[1], profile_parameters[0], rtol_NK=1e-8
-        )
-
-        new_Iy = self.limiter_handler.Iy_from_jtor(self.NK.jtor(jProfilePars, new_psi))
-        return (new_curr, new_psi, new_Iy)
-
-    # def nlstepper(
-    #     self,
-    #     active_voltage_vec,
-    #     trial_state,
-    #     old_state,
-    #     profile_parameters,
-    #     Jac=None,
-    #     method="broyden",
-    #     tol_curr=1e-3,
-    #     tol_GS=1e-4,
-    #     max_solving_iterations=20,
-    #     verbose=1,
-    # ):
-    #     trial_curr, trial_psi, _ = trial_state
-    #     iterations = 0
-
-    #     # Initial residual evaluation
-    #     resid, state_after_resid = self.F_function_curr_GS(
-    #         trial_curr,
-    #         old_state,
-    #         active_voltage_vec,
-    #         profile_parameters,
-    #         tol_GS,
-    #     )
-    #     err = float(jnp.linalg.norm(resid))
-
-    #     if verbose:
-    #         print(f"Initial residual = {err:.3e}")
-
-    #     # Compute exact Jacobian initially or if initial residual is very high
-    #     if (Jac is None) or (err > 1e3):
-    #         Jac = self.Jac_function_curr_GS(
-    #             trial_state, old_state, active_voltage_vec, profile_parameters
-    #         )
-
-    #     while (err > tol_curr) and (iterations < max_solving_iterations):
-    #         # 1. Direct solve: J * direction = -resid
-    #         try:
-    #             direction = jnp.linalg.solve(Jac, -resid)
-    #         except Exception:
-    #             # Fallback if Jac becomes singular
-    #             if verbose:
-    #                 print(
-    #                     "\n[Warning] Jacobian solve failed. Recomputing exact Jacobian..."
-    #                 )
-    #             Jac = self.Jac_function_curr_GS(
-    #                 state_after_resid, old_state, active_voltage_vec, profile_parameters
-    #             )
-    #             direction = jnp.linalg.solve(Jac, -resid)
-
-    #         # 2. Backtracking line search to prevent pushing inner static solve out of bounds
-    #         alpha = 1.0
-    #         min_alpha = 1e-3
-    #         step_accepted = False
-
-    #         while alpha >= min_alpha:
-    #             candidate_curr = trial_curr + alpha * direction
-
-    #             # Evaluate function at candidate step
-    #             candidate_resid, candidate_state = self.F_function_curr_GS(
-    #                 candidate_curr,
-    #                 old_state,
-    #                 active_voltage_vec,
-    #                 profile_parameters,
-    #                 tol_GS,
-    #             )
-    #             candidate_err = float(jnp.linalg.norm(candidate_resid))
-
-    #             # Accept step if residual is valid and doesn't explode
-    #             if jnp.all(jnp.isfinite(candidate_resid)) and (
-    #                 candidate_err < 10.0 * err
-    #             ):
-    #                 step_accepted = True
-    #                 break
-
-    #             alpha *= 0.5  # Reduce step size
-
-    #         # 3. Fallback recovery if step fails, residual spikes, or returns NaN
-    #         if not step_accepted or jnp.isnan(candidate_err):
-    #             if verbose:
-    #                 print(
-    #                     f"\n[Warning] Step rejected at iteration {iterations+1}. Recomputing exact Jacobian..."
-    #                 )
-
-    #             # Recompute exact Jacobian
-    #             Jac = self.Jac_function_curr_GS(
-    #                 state_after_resid, old_state, active_voltage_vec, profile_parameters
-    #             )
-    #             direction = jnp.linalg.solve(Jac, -resid)
-
-    #             # Try a conservative damped step
-    #             candidate_curr = trial_curr + 0.1 * direction
-    #             candidate_resid, candidate_state = self.F_function_curr_GS(
-    #                 candidate_curr,
-    #                 old_state,
-    #                 active_voltage_vec,
-    #                 profile_parameters,
-    #                 tol_GS,
-    #             )
-    #             candidate_err = float(jnp.linalg.norm(candidate_resid))
-
-    #         # 4. Update Jacobian Matrix
-    #         if method == "vjp":
-    #             # Recompute full exact Jacobian via VJP / AD
-    #             Jac = self.Jac_function_curr_GS(
-    #                 candidate_state, old_state, active_voltage_vec, profile_parameters
-    #             )
-
-    #         elif method == "broyden":
-    #             # Standard Direct Broyden (Rank-1 update to Jacobian matrix B)
-    #             s = candidate_curr - trial_curr
-    #             y = candidate_resid - resid
-    #             denom = jnp.dot(s, s)
-
-    #             # Update Jacobian matrix if step energy is non-zero
-    #             if denom > 1e-12:
-    #                 Jac = Jac + jnp.outer((y - Jac @ s), s) / denom
-    #             else:
-    #                 # Refresh exact Jacobian if step magnitude is too small
-    #                 Jac = self.Jac_function_curr_GS(
-    #                     candidate_state,
-    #                     old_state,
-    #                     active_voltage_vec,
-    #                     profile_parameters,
-    #                     tol_GS,
-    #                 )
-
-    #         # Advance state variables
-    #         trial_curr = candidate_curr
-    #         resid = candidate_resid
-    #         state_after_resid = candidate_state
-    #         err = candidate_err
-    #         iterations += 1
-
-    #         if verbose:
-    #             print(
-    #                 f"Iteration {iterations}, residual {err:.3e} (alpha={alpha:.3f}) using method={method}"
-    #             )
-
-    #     return state_after_resid, Jac
 
     # def unstable_mode_deformations(self, starting_dI=50, rtol_NK=1e-7, target_dIy=2e-3):
     #     """

@@ -283,3 +283,34 @@ def test_no_diverted_mask_falls_back_to_limiter_boundary():
     axis = eq.plot(show=False)
     assert axis is not None
     plt.close(axis.figure)
+
+
+def lao_and_tabulated_profiles(eq, refine_jtor, psi_n=np.linspace(0, 1, 129)):
+    """Lao85 profiles and their tabulation as GeneralPprimeFFprime profiles."""
+    lao = jtor.Lao85(
+        eq,
+        Ip=6.2e5,
+        fvac=0.5,
+        alpha=[1.127e5, 0.0],
+        beta=[0.3, 0.2],
+        alpha_logic=True,
+        beta_logic=True,
+        refine_jtor=refine_jtor,
+        nnx=4,
+        nny=4,
+    )
+    lao.Jtor(eq.R, eq.Z, eq.psi())
+    general = jtor.GeneralPprimeFFprime(
+        eq,
+        Ip=6.2e5,
+        fvac=0.5,
+        psi_n=psi_n,
+        pprime_data=lao.pprime(psi_n),
+        ffprime_data=lao.ffprime(psi_n),
+        interpolator="cubic_spline",
+        refine_jtor=refine_jtor,
+        nnx=4,
+        nny=4,
+    )
+    general.Jtor(eq.R, eq.Z, eq.psi())
+    return lao, general

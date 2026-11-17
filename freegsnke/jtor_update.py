@@ -1312,7 +1312,15 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
 
     Jtor = Jtor_universal.Jtor
 
-    def __init__(self, eq: object, *args: object, **kwargs: object) -> None:
+    def __init__(
+        self,
+        eq: object,
+        *args: object,
+        refine_jtor: bool = False,
+        nnx: int | None = None,
+        nny: int | None = None,
+        **kwargs: object,
+    ) -> None:
         """
         Initialise the general pprime/ffprime current profile.
 
@@ -1322,6 +1330,13 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
             Equilibrium object defining grid geometry and limiter structure.
         *args : object
             Positional arguments passed to the parent profile constructor.
+        refine_jtor : bool, optional
+            If True, enable subgrid refinement of the toroidal current density.
+            This is recommended when p' or FF' is non-zero at the plasma boundary.
+        nnx : int or None, optional
+            Refinement factor in the R-direction (must be even if used).
+        nny : int or None, optional
+            Refinement factor in the Z-direction (must be even if used).
         **kwargs : object
             Keyword arguments passed to the parent profile constructor.
         """
@@ -1331,6 +1346,7 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
 
         self.profile_parameter = []
         self.set_masks(eq=eq)
+        self.select_refinement(eq, refine_jtor, nnx, nny)
 
     def copy(self) -> GeneralPprimeFFprime:
         """

@@ -696,11 +696,21 @@ class Jtor_universal:
         refined_jtor = refined_jtor.reshape(
             -1, self.jtor_refiner.nnx, self.jtor_refiner.nny
         )
+        refined_djtordpsi = self.dJtordpsi.reshape(
+            -1, self.jtor_refiner.nnx, self.jtor_refiner.nny
+        )
+
+        # put to zero the current at refined points outside the LCFS (the profile
+        # functions are evaluated at psi_n clipped to 1 there, which is non-zero
+        # for profiles with current at the boundary)
+        inside_lcfs = (bilinear_psi_interp - self.psi_axis) / (
+            self.psi_bndry - self.psi_axis
+        ) <= 1.0
+        refined_jtor *= inside_lcfs
+        refined_djtordpsi *= inside_lcfs
+
         self.dJtordpsi = self.jtor_refiner.build_from_refined_jtor(
-            self.pure_djtordpsi,
-            self.dJtordpsi.reshape(-1),
-            self.jtor_refiner.nnx,
-            self.jtor_refiner.nny,
+            self.pure_djtordpsi, refined_djtordpsi
         )
 
         self.jtor = self.jtor_refiner.build_from_refined_jtor(

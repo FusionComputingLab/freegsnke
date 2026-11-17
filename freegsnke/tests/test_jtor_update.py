@@ -314,3 +314,64 @@ def lao_and_tabulated_profiles(eq, refine_jtor, psi_n=np.linspace(0, 1, 129)):
     )
     general.Jtor(eq.R, eq.Z, eq.psi())
     return lao, general
+
+
+def test_refined_profiles_copy(create_machine):
+    """Refined profiles can be copied, and the copy gives the same current density."""
+    eq, _ = create_machine
+    lao, general = lao_and_tabulated_profiles(eq, refine_jtor=True)
+
+    for profiles in (lao, general):
+        copied = profiles.copy()
+        assert copied._refine_jtor
+        np.testing.assert_allclose(
+            copied.Jtor(eq.R, eq.Z, eq.psi()), profiles.jtor, rtol=1e-12
+        )
+
+
+def test_general_refined_matches_lao_refined(create_machine):
+    """Refined tabulated profiles reproduce the refined Lao85 current density."""
+    eq, _ = create_machine
+
+    for refine_jtor in (False, True):
+        lao, general = lao_and_tabulated_profiles(eq, refine_jtor=refine_jtor)
+        assert np.linalg.norm(general.jtor - lao.jtor) < 1e-4 * np.linalg.norm(lao.jtor)
+        assert np.linalg.norm(
+            general.dJtordpsi - lao.dJtordpsi
+        ) < 1e-3 * np.linalg.norm(lao.dJtordpsi)
+
+    # refinement changes the current density at the boundary
+    unrefined = lao_and_tabulated_profiles(eq, False)[1]
+    assert np.linalg.norm(general.jtor - unrefined.jtor) > 0
+
+
+def test_refined_jtor_has_no_current_outside_lcfs(create_machine):
+    """With a current density at the plasma boundary, refined boundary cells
+    carry only the fraction of it that lies inside the LCFS."""
+    eq, _ = create_machine
+    psi_n = np.linspace(0, 1, 21)
+    pprime = 1e5
+    profiles = jtor.GeneralPprimeFFprime(
+        eq,
+        Ip=6.2e5,
+        fvac=0.5,
+        psi_n=psi_n,
+        # constant p', non-zero at the boundary
+        pprime_data=pprime * np.ones_like(psi_n),
+        ffprime_data=np.zeros_like(psi_n),
+        refine_jtor=True,
+        nnx=4,
+        nny=4,
+    )
+    profiles.Jtor(eq.R, eq.Z, eq.psi())
+
+    # current density relative to that of the profile everywhere inside the LCFS
+    full = profiles.L * pprime * eq.R / profiles.Raxis
+    fraction = profiles.jtor / full
+    assert np.all(fraction > -1e-12) and np.all(fraction < 1 + 1e-12)
+
+    # refined cells outside the (coarse) plasma are only partially inside the LCFS
+    refined = profiles.jtor_refiner.mask_to_refine
+    outside = refined & ~profiles.limiter_core_mask.astype(bool)
+    assert outside.any()
+    assert np.all(fraction[outside] < 1 - 1e-6)

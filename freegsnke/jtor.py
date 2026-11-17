@@ -1885,12 +1885,29 @@ class GeneralPprimeFFprime(Profile):
         # sum together
         Jtor = pprime_term + ffprime_term
 
+        # calculate dJ/dpsi_n (by central differences, as the profile functions
+        # need not provide derivatives)
+        h = 1e-4
+        psi_norm_plus = np.clip(psi_norm + h, 0.0, 1.0)
+        psi_norm_minus = np.clip(psi_norm - h, 0.0, 1.0)
+        dJtordpsin = (
+            (self.pprime_func(psi_norm_plus) - self.pprime_func(psi_norm_minus))
+            * R
+            / self.Raxis
+            + (self.ffprime_func(psi_norm_plus) - self.ffprime_func(psi_norm_minus))
+            * self.Raxis
+            / R
+            / mu0
+        ) / (psi_norm_plus - psi_norm_minus)
+        self.dJtordpsi = dJtordpsin / (psi_axis - psi_bndry)
+
         if torefine:
             return Jtor
 
         # put to zero all current outside the LCFS
         if mask is not None:
             Jtor *= mask
+            self.dJtordpsi *= mask
 
         # if Ip normalisation is required, do it
         if self.Ip_logic:
@@ -1900,6 +1917,7 @@ class GeneralPprimeFFprime(Profile):
                 raise ValueError("Total plasma current is zero! Cannot renormalise.")
             L = self.Ip / (jtorIp * dR * dZ)
             Jtor = L * Jtor
+            self.dJtordpsi *= L
         else:
             L = 1.0
 

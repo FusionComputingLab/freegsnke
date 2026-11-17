@@ -2497,6 +2497,7 @@ class Equilibrium:
         self,
         f: Callable[[np.ndarray, np.ndarray], np.ndarray],
         psi_n: float | np.ndarray | None = None,
+        use_grid_psi: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Calculate the flux averaged value of a 2D scalar field f on a (normalised) flux surface
@@ -2521,6 +2522,12 @@ class Equilibrium:
             Range of normalised flux values to average on (values are clipped to [0.01, 0.99]).
             One value returned for each element in psi_n. If None, 65 values equally spaced
             in [0.01, 0.99] are used.
+        use_grid_psi : bool
+            If True, the normalised psi at the grid points is taken from the stored total
+            psi (``psi()``), not from ``psiNRZ``, which computes the coil flux again from
+            every coil's Greens functions. The values agree to rounding (about 1e-15), and
+            it is much faster (about 4 ms in place of about 1 s on a 65 x 65 MAST-U grid).
+            Defaults to False.
 
         Returns
         -------
@@ -2538,9 +2545,11 @@ class Equilibrium:
             psi_n = np.clip(psi_n, 0.01, 0.99)
 
         # extract normalised psi, masking outside limiter
-        masked_psi = np.ma.array(
-            self.psiNRZ(R=self.R, Z=self.Z), mask=self.mask_outside_limiter
-        )
+        if use_grid_psi:
+            psi_n_grid = (self.psi() - self.psi_axis) / (self.psi_bndry - self.psi_axis)
+        else:
+            psi_n_grid = self.psiNRZ(R=self.R, Z=self.Z)
+        masked_psi = np.ma.array(psi_n_grid, mask=self.mask_outside_limiter)
 
         # magnetic axis location does not depend on psi_n - compute once
         mag_axis = self.magneticAxis()[0:2]

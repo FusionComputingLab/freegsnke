@@ -136,7 +136,8 @@ def test_linearised_growth_rate(create_machine, create_solver, tolerance):
         np.flatnonzero(selected_passive_modes),
         np.arange(50),
     )
-    true_GR = 0.05900
+    # Reference with finite-current cells restored around the X-points.
+    true_GR = 0.05890
 
     assert (
         abs((stepping.linearised_sol.instability_timescale[0] - true_GR) / true_GR)

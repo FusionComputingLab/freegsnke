@@ -70,3 +70,23 @@ Fixture provenance is included in its JSON metadata and in `measurements.json`.
 This demonstrates one numerical discontinuity; it does not establish that every
 convergence failure or negative growth timescale has this cause. The change does
 not add convergence handling or alter the dynamics/linearization algorithms.
+
+## Numerical regression references
+
+The full solver suite initially passed 367 tests and failed two stored-reference
+checks (11 skips and one expected failure). Both checks pass when only the
+original mask rule is reinstated, establishing that the correction causes the
+reference changes. The affected references are refreshed without relaxing their
+tolerances:
+
+- The LU dynamics timescale changes from 0.0590001 s to 0.0588974 s (0.174%).
+- The inverse equilibrium has a maximum coil-current change of 66.84 A, a radial
+  axis shift of 0.993 mm, and X-points closer to the requested `(0.6, ±1.1)` m:
+  about 0.58 mm away, compared with 3.2 mm previously. All coil limits remain
+  satisfied, and its GS relative residual is 8.41×10⁻⁷ against a 10⁻⁶ target.
+
+The inverse current/flux arrays and expected critical-point positions now describe
+the restored mask. Its regression also explicitly checks solver convergence.
+After those reference-only updates, all 15 affected critical-point, growth-rate
+and inverse-solve checks pass. Black/isort checks pass and docstring coverage is
+100%. The full suite was not repeated after changing the test references.

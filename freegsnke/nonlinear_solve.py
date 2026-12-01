@@ -2059,6 +2059,34 @@ class nl_solver:
             self.profiles2.diverted_core_mask,
         )
 
+    def _accept_linearization_GS(self, rtol_NK: float, label: str) -> None:
+        """Continue an unconverged final GS solve once, then reject the column.
+
+        The continuation uses the same perturbed equilibrium, profiles, tolerance
+        and symmetry constraint. Failure raises RuntimeError before a response is
+        accepted, including when the solver returns a non-finite residual.
+        """
+        if (
+            not np.isfinite(self.NK.relative_change)
+            or self.NK.relative_change > rtol_NK
+        ):
+            self.NK.forward_solve(
+                self.eq2,
+                self.profiles2,
+                target_relative_tolerance=rtol_NK,
+                suppress=True,
+                force_up_down_symmetric=self.force_up_down_symmetric,
+            )
+        if (
+            not np.isfinite(self.NK.relative_change)
+            or self.NK.relative_change > rtol_NK
+        ):
+            raise RuntimeError(
+                f"GS solve for {label} did not converge after one continuation: "
+                f"relative residual {self.NK.relative_change:.6g}, requested "
+                f"{rtol_NK:.6g}; linearization rejected"
+            )
+
     def _build_dIydI_column(
         self,
         j: int,
@@ -2186,6 +2214,19 @@ class nl_solver:
         else:
             self.final_dI_record[j] = self.starting_dI[j]
 
+        self._accept_linearization_GS(
+            target_relative_tolerance_linearization, f"current column {j}"
+        )
+        if force_core_mask_linearization and not self._core_mask_matches():
+            raise RuntimeError(
+                f"GS continuation changed the core mask for current column {j}; "
+                "linearization rejected"
+            )
+        # A continuation can change the final state. Derive every returned
+        # response from that same accepted equilibrium.
+        dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
+        dIydIj = dIy / self.final_dI_record[j]
+        rel_ndIy = np.linalg.norm(dIy) / self.nIy
         starting_dI = float(self.starting_dI[j])
         final_dI = float(self.final_dI_record[j])
         self.starting_dI[j] = final_dI
@@ -2353,7 +2394,7 @@ class nl_solver:
         return f"beta_{j - self.n_profiles_parameters_alpha}"
 
     def _build_dIydtheta_column(
-        self, j: int, delta: float, rtol_NK: float
+        self, j: int, delta: float, rtol_NK: float, check_convergence: bool = True
     ) -> tuple[int, np.ndarray, float, np.ndarray, float, float]:
         """
         Build and return one independent profile-response column.
@@ -2366,6 +2407,9 @@ class nl_solver:
             Perturbation of the profile parameter.
         rtol_NK : float
             Relative tolerance for the static GS solve.
+        check_convergence : bool, optional
+            Require convergence before returning a final column. Set False only
+            for perturbation-calibration probes that may be discarded.
 
         Returns
         -------
@@ -2380,6 +2424,9 @@ class nl_solver:
             self._profile_parameters_for_column(self._column_profiles, j, delta)
         )
         self.assign_currents_solve_GS(np.copy(self.currents_vec), rtol_NK)
+
+        if check_convergence:
+            self._accept_linearization_GS(rtol_NK, f"profile column {j}")
 
         dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
         dv = (
@@ -2401,6 +2448,7 @@ class nl_solver:
         rtol_NK: float,
         perturbations: np.ndarray,
         plasma_descriptor_function: Callable[[object], np.ndarray],
+        check_convergence: bool = True,
     ) -> list[tuple]:
         """
         Build profile-response columns serially or in isolated processes.
@@ -2415,6 +2463,8 @@ class nl_solver:
             Perturbation of each independent profile parameter.
         plasma_descriptor_function : Callable[[object], np.ndarray]
             Function returning the 1D array of plasma descriptors of an equilibrium.
+        check_convergence : bool, optional
+            Require converged final columns; False permits calibration probes.
 
         Returns
         -------
@@ -2428,7 +2478,7 @@ class nl_solver:
             start method is unavailable.
         """
         arguments = [
-            (int(j), float(perturbations[j]), rtol_NK)
+            (int(j), float(perturbations[j]), rtol_NK, check_convergence)
             for j in range(self.n_profiles_parameters)
         ]
         self._column_profiles = profiles.copy()
@@ -2673,6 +2723,7 @@ class nl_solver:
                     target_relative_tolerance_linearization,
                     self.starting_dtheta,
                     plasma_descriptor_function,
+                    check_convergence=False,
                 )
                 for j, column, ndIy, descriptor_column, _, _ in column_results:
                     self.dIydtheta[:, j] = column
@@ -2689,10 +2740,18 @@ class nl_solver:
                             f"  Final delta parameter = {self.final_dtheta_record[j]}"
                         )
 
-                if (
+                rescale = (
                     np.abs(np.log10(self.final_dtheta_record / self.starting_dtheta))
                     > 0.5
-                ).any():
+                ).any()
+                unconverged = any(
+                    not np.isfinite(row[5])
+                    or row[5] > target_relative_tolerance_linearization
+                    for row in column_results
+                )
+                if rescale or unconverged:
+                    if not rescale:
+                        self.final_dtheta_record = np.copy(self.starting_dtheta)
                     column_results = self._build_dIydtheta_columns(
                         profiles_copy,
                         target_relative_tolerance_linearization,

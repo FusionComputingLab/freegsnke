@@ -118,6 +118,53 @@ def test_setup_logging_custom_stream_format_and_force():
     assert len(root_logger.handlers) == 1
 
 
+def test_setup_logging_preserves_empty_format_string():
+    """Verify explicit fmt='' emits unformatted messages instead of DEFAULT_FORMAT."""
+    stream = io.StringIO()
+    setup_logging(level="INFO", stream=stream, fmt="")
+
+    logger = get_logger("freegsnke.test_empty_fmt")
+    logger.info("plain message")
+    assert stream.getvalue().splitlines() == ["plain message"]
+
+    stream_default = io.StringIO()
+    setup_logging(level="INFO", stream=stream_default, fmt=None)
+    logger.info("default message")
+    assert (
+        "INFO [freegsnke.test_empty_fmt]: default message" in stream_default.getvalue()
+    )
+
+
+def test_enable_default_handler_restores_stdout_after_custom_stream(capsys):
+    """Verify enable_default_handler replaces a custom stream handler with sys.stdout."""
+    custom_stream = io.StringIO()
+    setup_logging(level="DEBUG", stream=custom_stream)
+
+    logger = get_logger("freegsnke.test_restore_stdout")
+    logger.debug("to custom stream")
+    assert "to custom stream" in custom_stream.getvalue()
+    assert capsys.readouterr().out == ""
+
+    root_logger = get_logger()
+    handlers_before = list(root_logger.handlers)
+    assert any(getattr(h, "stream", None) is custom_stream for h in handlers_before)
+
+    enable_default_handler()
+    assert root_logger.propagate is False
+    assert len(root_logger.handlers) == len(handlers_before)
+    assert not any(
+        getattr(h, "stream", None) is custom_stream for h in root_logger.handlers
+    )
+
+    before_len = len(custom_stream.getvalue())
+    logger.debug("back to stdout")
+    assert len(custom_stream.getvalue()) == before_len
+    assert (
+        "DEBUG [freegsnke.test_restore_stdout]: back to stdout"
+        in capsys.readouterr().out
+    )
+
+
 def test_enable_disable_default_handler_and_propagate():
     """Verify toggling default handler updates handlers and propagate flag."""
     root_logger = get_logger()

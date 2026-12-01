@@ -171,7 +171,7 @@ def setup_logging(
     else:
         handler = logging.StreamHandler(stream)
     handler.setLevel(norm_level)
-    handler.setFormatter(logging.Formatter(fmt or DEFAULT_FORMAT))
+    handler.setFormatter(logging.Formatter(DEFAULT_FORMAT if fmt is None else fmt))
     logger.addHandler(handler)
     logger.propagate = False
     _default_handler = handler
@@ -206,7 +206,10 @@ def enable_default_handler() -> None:
     logger = logging.getLogger(PACKAGE_LOGGER_NAME)
     for nh in [h for h in logger.handlers if isinstance(h, logging.NullHandler)]:
         logger.removeHandler(nh)
-    if _default_handler is None or _default_handler not in logger.handlers:
+    if (
+        not isinstance(_default_handler, _DynamicStdoutStreamHandler)
+        or _default_handler not in logger.handlers
+    ):
         target_level = logging.INFO if logger.level == logging.NOTSET else logger.level
         setup_logging(level=target_level, stream=None)
     else:

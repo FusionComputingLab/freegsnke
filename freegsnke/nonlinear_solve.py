@@ -26,7 +26,7 @@ import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
-from typing import Callable
+from typing import Callable, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -2511,6 +2511,7 @@ class nl_solver:
         perturbations: np.ndarray,
         plasma_descriptor_function: Callable[[object], np.ndarray],
         check_convergence: bool = True,
+        columns: Sequence[int] | None = None,
     ) -> list[tuple]:
         """
         Build profile-response columns serially or in isolated processes.
@@ -2527,6 +2528,9 @@ class nl_solver:
             Function returning the 1D array of plasma descriptors of an equilibrium.
         check_convergence : bool, optional
             Require converged final columns; False permits calibration probes.
+        columns : Sequence of int or None, optional
+            Subset of independent profile-column indices to build. Defaults to
+            all ``n_profiles_parameters`` columns.
 
         Returns
         -------
@@ -2539,9 +2543,12 @@ class nl_solver:
             If more than one worker is requested but the 'fork' multiprocessing
             start method is unavailable.
         """
+        column_indices = (
+            range(self.n_profiles_parameters) if columns is None else columns
+        )
         arguments = [
             (int(j), float(perturbations[j]), rtol_NK, check_convergence)
-            for j in range(self.n_profiles_parameters)
+            for j in column_indices
         ]
         self._column_profiles = profiles.copy()
         self._column_plasma_descriptor_function = plasma_descriptor_function
@@ -2828,30 +2835,42 @@ class nl_solver:
                     np.abs(np.log10(self.final_dtheta_record / self.starting_dtheta))
                     > 0.5
                 ).any()
-                unconverged = any(
-                    not np.isfinite(row[5])
-                    or row[5] > target_relative_tolerance_linearization
+                unconverged_columns = [
+                    row[0]
                     for row in column_results
-                )
-                if rescale or unconverged:
-                    if not rescale:
+                    if not np.isfinite(row[5])
+                    or row[5] > target_relative_tolerance_linearization
+                ]
+                if rescale or unconverged_columns:
+                    if rescale:
+                        checked_results = self._build_dIydtheta_columns(
+                            profiles_copy,
+                            target_relative_tolerance_linearization,
+                            self.final_dtheta_record,
+                            plasma_descriptor_function,
+                        )
+                        accepted_results = checked_results
+                    else:
                         self.final_dtheta_record = np.copy(self.starting_dtheta)
-                    column_results = self._build_dIydtheta_columns(
-                        profiles_copy,
-                        target_relative_tolerance_linearization,
-                        self.final_dtheta_record,
-                        plasma_descriptor_function,
-                    )
+                        checked_results = self._build_dIydtheta_columns(
+                            profiles_copy,
+                            target_relative_tolerance_linearization,
+                            self.final_dtheta_record,
+                            plasma_descriptor_function,
+                            columns=unconverged_columns,
+                        )
+                        checked_by_column = {row[0]: row for row in checked_results}
+                        accepted_results = [
+                            checked_by_column.get(row[0], row) for row in column_results
+                        ]
                     for (
                         j,
-                        column,
+                        _,
                         rel_ndIy,
-                        descriptor_column,
+                        _,
                         initial_rel_residual,
                         relative_change,
-                    ) in column_results:
-                        built_dIydtheta[:, j] = column
-                        built_dvdtheta[:, j] = descriptor_column
+                    ) in checked_results:
                         log_level = logging.INFO if verbose else logging.DEBUG
                         if logger.isEnabledFor(log_level):
                             logger.log(
@@ -2870,10 +2889,12 @@ class nl_solver:
                             )
 
                 else:
-                    for j, column, _, descriptor_column, _, _ in column_results:
-                        built_dIydtheta[:, j] = column
-                        built_dvdtheta[:, j] = descriptor_column
                     self.final_dtheta_record = 1.0 * self.starting_dtheta
+                    accepted_results = column_results
+
+                for j, column, _, descriptor_column, _, _ in accepted_results:
+                    built_dIydtheta[:, j] = column
+                    built_dvdtheta[:, j] = descriptor_column
 
                 self.dIydtheta = built_dIydtheta
                 self.dvdtheta = built_dvdtheta

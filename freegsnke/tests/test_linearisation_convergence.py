@@ -217,7 +217,7 @@ def test_profile_probe_is_only_reused_if_converged(probe_residual, rescale):
     assert calls[0].kwargs == {"check_convergence": False}
     if repeat:
         np.testing.assert_array_equal(calls[1].args[2], [10.0] if rescale else [0.1])
-        assert calls[1].kwargs == {}
+        assert calls[1].kwargs == ({} if rescale else {"columns": [0]})
 
 
 @pytest.mark.parametrize("scaled_dI", [0.0, np.inf, np.nan])
@@ -250,6 +250,14 @@ def test_degenerate_profile_probe_ndIy_falls_back_to_starting_dtheta(
     solver.starting_dtheta = np.array([0.1, 0.2])
     solver.final_dtheta_record = np.zeros(2)
     solver.approved_target_dtheta = np.array([0.01, 0.01])
+    second_pass = (
+        [
+            (0, np.full(2, 2.0), 0.01, np.zeros(2), 1.0, 1e-8),
+            (1, np.full(2, 3.0), 0.01, np.zeros(2), 1.0, 1e-8),
+        ]
+        if other_rescales
+        else [(1, np.full(2, 3.0), 0.01, np.zeros(2), 1.0, 1e-8)]
+    )
     solver._build_dIydtheta_columns = Mock(
         side_effect=[
             [
@@ -263,10 +271,7 @@ def test_degenerate_profile_probe_ndIy_falls_back_to_starting_dtheta(
                 ),
                 (1, np.full(2, np.nan), bad_ndIy, np.zeros(2), 1.0, np.nan),
             ],
-            [
-                (0, np.full(2, 2.0), 0.01, np.zeros(2), 1.0, 1e-8),
-                (1, np.full(2, 3.0), 0.01, np.zeros(2), 1.0, 1e-8),
-            ],
+            second_pass,
         ]
     )
     profiles = SimpleNamespace(
@@ -376,3 +381,78 @@ def test_failed_relinearise_restores_cached_linearization_and_state():
     assert solver.dIydI_ICs is cached_dIydI
     assert solver.dRZdI_ICs is cached_dRZdI
     assert solver.dIydtheta_ICs is cached_dIydtheta
+
+
+def test_unrescaled_profile_retry_only_resolves_unconverged_columns():
+    solver = column_solver()
+    solver.n_linearization_workers = 1
+    solver.n_profiles_parameters = 3
+    solver.profiles_param = "betap"
+    solver.check_and_change_profiles = lambda _: None
+    built = []
+    solver._build_dIydtheta_column = lambda j, delta, rtol, check=True: (
+        built.append((j, delta, check)) or (j,)
+    )
+    profiles = SimpleNamespace(
+        alpha_m=1.0,
+        alpha_n=2.0,
+        betap=0.5,
+        copy=lambda: SimpleNamespace(alpha_m=1.0, alpha_n=2.0, betap=0.5),
+    )
+
+    subset = solver._build_dIydtheta_columns(
+        profiles,
+        1e-4,
+        np.array([0.1, 0.2, 0.3]),
+        lambda _: np.zeros(2),
+        columns=[1],
+    )
+    assert subset == [(1,)]
+    assert built == [(1, 0.2, True)]
+
+    solver2 = column_solver()
+    solver2.build_current_vec = lambda *args: None
+    solver2.n_metal_modes = 0
+    solver2.n_profiles_parameters = 2
+    solver2.profiles_param = None
+    solver2.n_profiles_parameters_alpha = 2
+    solver2.n_profiles_parameters_beta = 0
+    solver2.plasma_domain_size = 2
+    solver2.dIydtheta_ICs = None
+    solver2.starting_dtheta = np.array([0.1, 0.2])
+    solver2.final_dtheta_record = np.zeros(2)
+    solver2.approved_target_dtheta = np.array([0.01, 0.01])
+    solver2._build_dIydtheta_columns = Mock(
+        side_effect=[
+            [
+                (0, np.full(2, 1.0), 0.01, np.full(2, 10.0), 1.0, 1e-8),
+                (1, np.full(2, 99.0), 0.01, np.full(2, 88.0), 1.0, 1.0),
+            ],
+            [(1, np.full(2, 3.0), 0.01, np.full(2, 30.0), 1.0, 1e-8)],
+        ]
+    )
+    lao_profiles = SimpleNamespace(
+        jtor=np.ones(2),
+        alpha=np.array([1.0, 2.0]),
+        beta=np.array([]),
+        copy=lambda: object(),
+    )
+
+    solver2.build_linearization(
+        solver2.eq2,
+        lao_profiles,
+        np.ones((2, 1)),
+        None,
+        1e-4,
+        False,
+        False,
+        lambda _: np.zeros(2),
+    )
+
+    calls = solver2._build_dIydtheta_columns.call_args_list
+    assert len(calls) == 2
+    assert calls[1].kwargs == {"columns": [1]}
+    np.testing.assert_array_equal(solver2.dIydtheta_ICs[:, 0], 1.0)
+    np.testing.assert_array_equal(solver2.dIydtheta_ICs[:, 1], 3.0)
+    np.testing.assert_array_equal(solver2.dvdtheta[:, 0], 10.0)
+    np.testing.assert_array_equal(solver2.dvdtheta[:, 1], 30.0)

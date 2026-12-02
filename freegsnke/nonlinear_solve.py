@@ -3391,7 +3391,9 @@ class nl_solver:
 
         self.assign_trial_solution_state(from_linear=from_linear)
 
-        self.rtol_NK = working_relative_tol_GS * self.d_plasma_psi_step
+        # An unchanged flux range must not make the next GS tolerance zero.
+        if self.d_plasma_psi_step > 0:
+            self.rtol_NK = working_relative_tol_GS * self.d_plasma_psi_step
 
     def assign_trial_solution_state(self, from_linear: bool = False) -> None:
         """

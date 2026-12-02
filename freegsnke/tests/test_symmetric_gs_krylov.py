@@ -18,8 +18,11 @@ def toy_solver(odd_residual=0.0):
     eq = SimpleNamespace(
         plasma_psi=target + 0.05 * target,
         solved=True,
+        target=target,
         _vgreen=None,
-        tokamak=SimpleNamespace(getPsitokamak=lambda **kwargs: np.zeros(shape)),
+        tokamak=SimpleNamespace(
+            getPsitokamak=lambda **kwargs: np.zeros(shape), current_vec=np.zeros(1)
+        ),
     )
     eq.set_plasma_psi = lambda values: setattr(eq, "plasma_psi", values.copy())
     solver = NKGSsolver.__new__(NKGSsolver)
@@ -29,9 +32,9 @@ def toy_solver(odd_residual=0.0):
     solver.port_critical = lambda eq, profiles: None
     evaluations = []
 
-    def residual(plasma, vacuum, profiles):
-        evaluations.append(plasma.copy())
-        return plasma - target.ravel() + odd_residual * odd.ravel()
+    def residual(plasma_psi, tokamak_psi, profiles):
+        evaluations.append(plasma_psi.copy())
+        return plasma_psi - target.ravel() + odd_residual * odd.ravel()
 
     solver.F_function = residual
     return solver, eq, SimpleNamespace(), odd.ravel(), evaluations
@@ -85,20 +88,61 @@ def test_krylov_trials_and_random_restarts_respect_requested_symmetry(symmetric)
         assert any(not np.array_equal(v, v[:, ::-1]) for v in searches[1:])
 
 
-def test_outer_convergence_still_checks_the_full_unprojected_residual():
-    """Projection must not hide an incompatible odd residual from acceptance."""
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_standalone_forward_uses_the_requested_residual_consistently(symmetric):
+    """Forced symmetry uses P F(P psi) for both updates and convergence."""
     solver, eq, profiles, _, _ = toy_solver(odd_residual=0.01)
     solver.forward_solve(
         eq,
         profiles,
-        target_relative_tolerance=1e-8,
+        target_relative_tolerance=1e-7,
         max_solving_iterations=1,
         max_n_directions=0,
-        force_up_down_symmetric=True,
+        force_up_down_symmetric=symmetric,
         suppress=True,
     )
-    residual = solver.F_function(eq.plasma_psi.ravel(), None, profiles)
-    actual = solver.relative_del_residual(residual, eq.plasma_psi)[0]
-    assert actual > 1e-8
+    native = solver.F_function(eq.plasma_psi.ravel(), None, profiles)
+    expected = (
+        solver._symmetric_residual(eq.plasma_psi.ravel(), None, profiles)
+        if symmetric
+        else native
+    )
+    actual = solver.relative_del_residual(expected, eq.plasma_psi)[0]
     assert solver.relative_change == actual
-    np.testing.assert_array_equal(eq.plasma_psi, eq.plasma_psi[:, ::-1])
+    assert solver.relative_change < 1e-7
+    if symmetric:
+        np.testing.assert_array_equal(eq.plasma_psi, eq.plasma_psi[:, ::-1])
+        assert solver.relative_del_residual(native, eq.plasma_psi)[0] > 1e-7
+    else:
+        assert not np.array_equal(eq.plasma_psi, eq.plasma_psi[:, ::-1])
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_inverse_initial_check_uses_the_requested_residual(symmetric):
+    """The inverse loop must use the same projected residual as forward solves."""
+    solver, eq, profiles, _, _ = toy_solver(odd_residual=0.01)
+    eq.plasma_psi = eq.target.copy()
+    profiles.diverted_core_mask = None
+    constrain = SimpleNamespace(prepare_for_solve=lambda eq: None)
+    measured = []
+    metric = solver.relative_del_residual
+
+    def record(res, psi):
+        measured.append(res.copy())
+        return metric(res, psi)
+
+    solver.relative_del_residual = record
+    solver.inverse_solve(
+        eq,
+        profiles,
+        constrain,
+        target_relative_tolerance=1e-7,
+        max_solving_iterations=0,
+        force_up_down_symmetric=symmetric,
+        suppress=True,
+    )
+    assert len(measured) == 1
+    if symmetric:
+        np.testing.assert_array_equal(measured[0], 0.0)
+    else:
+        assert np.linalg.norm(measured[0]) > 0.0

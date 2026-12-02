@@ -646,6 +646,17 @@ class NKGSsolver:
 
         return residual
 
+    def _even_field(self, values):
+        """Project a flattened grid field onto its even-in-Z part."""
+        values = values.reshape(self.nx, self.ny)
+        return (0.5 * (values + values[:, ::-1])).reshape(-1)
+
+    def _symmetric_residual(self, plasma_psi, tokamak_psi, profiles):
+        """Evaluate P F(P psi), the projected static problem for an even plasma."""
+        return self._even_field(
+            self.F_function(self._even_field(plasma_psi), tokamak_psi, profiles)
+        )
+
     def port_critical(self, eq: object, profiles: object) -> None:
         """
         Transfer critical equilibrium and topology information from the
@@ -812,15 +823,19 @@ class NKGSsolver:
         vary_tokamak=False,
         require_xpoint=False,
         max_attempts=32,
+        residual_function=None,
     ):
         """Find a finite, geometrically valid update in a bounded number of trials.
 
         This preserves the existing 0.75 reduction, without imposing a new
-        residual-decrease criterion. Only expected numerical/geometry failures
+        residual-decrease criterion. The supplied solve residual is used for
+        trials and restoration. Only expected numerical/geometry failures
         trigger retries. On failure, restore the accepted flux and derived
         profile state before raising; never swallow interrupts or programming
         errors. The returned scale also applies to an inverse current update.
         """
+        if residual_function is None:
+            residual_function = self.F_function
         base = tokamak_psi if vary_tokamak else plasma_psi
         scale = 1.0
         accepted = False
@@ -836,7 +851,7 @@ class NKGSsolver:
                 try:
                     if not np.all(np.isfinite(point)):
                         raise ValueError("Non-finite trial flux")
-                    value = self.F_function(
+                    value = residual_function(
                         plasma_psi if vary_tokamak else point,
                         point if vary_tokamak else tokamak_psi,
                         profiles,
@@ -862,7 +877,7 @@ class NKGSsolver:
                     profiles.diverted_core_mask = accepted_core_mask
                 eq.set_plasma_psi(plasma_psi.reshape(self.nx, self.ny))
                 try:
-                    self.F_function(plasma_psi, tokamak_psi, profiles)
+                    residual_function(plasma_psi, tokamak_psi, profiles)
                     self.port_critical(eq, profiles)
                 except Exception:
                     logger.warning(
@@ -872,9 +887,11 @@ class NKGSsolver:
                 finally:
                     eq.solved = was_solved
 
-    def _finalize_forward(self, eq, profiles, plasma_psi):
-        """Synchronise the retained field, full residual and derived state."""
-        residual = self.F_function(plasma_psi, self.tokamak_psi, profiles)
+    def _finalize_forward(self, eq, profiles, plasma_psi, residual_function=None):
+        """Synchronise the retained field, selected residual and derived state."""
+        if residual_function is None:
+            residual_function = self.F_function
+        residual = residual_function(plasma_psi, self.tokamak_psi, profiles)
         self.relative_change = self.relative_del_residual(residual, plasma_psi)[0]
         eq.set_plasma_psi(plasma_psi.reshape(self.nx, self.ny))
         self.port_critical(eq=eq, profiles=profiles)
@@ -964,8 +981,9 @@ class NKGSsolver:
             each explored Krylov direction.
 
         force_up_down_symmetric : bool
-            If True, restricts the flux and inner Krylov search to even-in-Z
-            fields, including random restarts and residual evaluations.
+            If True, solves the projected problem P F(P psi) = 0, where P
+            averages a field with its Z reflection. Convergence checks and the
+            inner Krylov search use this same symmetric residual.
 
         verbose : bool
             Enables detailed iteration logging.
@@ -1000,6 +1018,10 @@ class NKGSsolver:
 
         picard_flag = 0
 
+        residual_function = (
+            self._symmetric_residual if force_up_down_symmetric else self.F_function
+        )
+
         # ------------------------------------------------------------
         # Initial trial plasma flux
         # Optionally enforce up-down symmetry
@@ -1028,7 +1050,7 @@ class NKGSsolver:
 
         while (control_trial_psi is False) and (n_up < 10):
             try:
-                res0 = self.F_function(trial_plasma_psi, self.tokamak_psi, profiles)
+                res0 = residual_function(trial_plasma_psi, self.tokamak_psi, profiles)
                 control_trial_psi = True
                 log.append("Initial guess for plasma_psi successful, residual found.")
 
@@ -1045,7 +1067,7 @@ class NKGSsolver:
             )
             eq.adjust_psi_plasma()
             trial_plasma_psi = np.copy(eq.plasma_psi).reshape(-1)
-            res0 = self.F_function(trial_plasma_psi, self.tokamak_psi, profiles)
+            res0 = residual_function(trial_plasma_psi, self.tokamak_psi, profiles)
             control_trial_psi = True
 
         # store initial toroidal current profile
@@ -1064,22 +1086,6 @@ class NKGSsolver:
         self.best_psi = trial_plasma_psi
 
         args = [self.tokamak_psi, profiles]
-
-        if force_up_down_symmetric:
-
-            def even_field(values):
-                """Project a flattened grid field onto its even-in-Z part."""
-                values = values.reshape(self.shape)
-                return (0.5 * (values + values[:, ::-1])).reshape(-1)
-
-            def krylov_residual(plasma_psi, tokamak_psi, profiles):
-                """Evaluate the residual within the symmetric search space."""
-                return even_field(
-                    self.F_function(even_field(plasma_psi), tokamak_psi, profiles)
-                )
-
-        else:
-            krylov_residual = self.F_function
 
         # initial Krylov search direction = residual
         starting_direction = np.copy(res0)
@@ -1132,12 +1138,12 @@ class NKGSsolver:
                 self.nksolver.Arnoldi_iteration(
                     x0=trial_plasma_psi.copy(),
                     dx=(
-                        even_field(starting_direction)
+                        self._even_field(starting_direction)
                         if force_up_down_symmetric
                         else starting_direction.copy()
                     ),
-                    R0=even_field(res0) if force_up_down_symmetric else res0.copy(),
-                    F_function=krylov_residual,
+                    R0=res0.copy(),
+                    F_function=residual_function,
                     args=args,
                     step_size=step_size,
                     scaling_with_n=scaling_with_n,
@@ -1172,7 +1178,12 @@ class NKGSsolver:
             # If critical points disappear, shrink step
             # --------------------------------------------------------
             n_trial_plasma_psi, new_res0, scale = self._backtrack_valid_update(
-                eq, profiles, trial_plasma_psi, self.tokamak_psi, update
+                eq,
+                profiles,
+                trial_plasma_psi,
+                self.tokamak_psi,
+                update,
+                residual_function=residual_function,
             )
             update = update * scale
             if scale < 1.0:
@@ -1237,6 +1248,7 @@ class NKGSsolver:
                     trial_plasma_psi,
                     self.tokamak_psi,
                     update * reduce_by,
+                    residual_function=residual_function,
                 )
 
                 starting_direction = np.copy(res0)
@@ -1268,7 +1280,9 @@ class NKGSsolver:
         if self.best_relative_change < rel_change:
             self.relative_change = 1.0 * self.best_relative_change
             trial_plasma_psi = np.copy(self.best_psi)
-        rel_change = self._finalize_forward(eq, profiles, trial_plasma_psi)
+        rel_change = self._finalize_forward(
+            eq, profiles, trial_plasma_psi, residual_function=residual_function
+        )
 
         # ------------------------------------------------------------
         # Print output to user
@@ -1919,8 +1933,8 @@ class NKGSsolver:
             L2 regularisation factor applied when using the full Jacobian.
 
         force_up_down_symmetric : bool, optional (default=False)
-            If True, projects the initial plasma flux and enforces up-down
-            symmetry in all main and full-Jacobian forward solves.
+            If True, projects the initial plasma flux and uses the symmetric
+            residual P F(P psi) in the inverse loop and all forward solves.
 
         verbose : bool, optional (default=False)
             If True, prints iteration progress and diagnostic information.
@@ -1947,6 +1961,10 @@ class NKGSsolver:
         • For diverted equilibria, current updates are automatically
           resized to prevent loss of X-points or O-points.
         """
+
+        residual_function = (
+            self._symmetric_residual if force_up_down_symmetric else self.F_function
+        )
 
         # suppress overrides verbose output
         if suppress:
@@ -1987,7 +2005,7 @@ class NKGSsolver:
         # Compute initial GS residual for current plasma + coil state
         # ------------------------------------------------------------
         try:
-            GS_residual = self.F_function(
+            GS_residual = residual_function(
                 tokamak_psi=self.tokamak_psi.reshape(-1),
                 plasma_psi=eq.plasma_psi.reshape(-1),
                 profiles=profiles,
@@ -2131,6 +2149,7 @@ class NKGSsolver:
                     delta_tokamak_psi,
                     vary_tokamak=True,
                     require_xpoint=True,
+                    residual_function=residual_function,
                 )
                 if scale < 1.0:
                     logger.log(

@@ -1155,10 +1155,10 @@ class NKGSsolver:
                 norm_rel_change = self.relative_norm_residual(res0, trial_plasma_psi)
                 rel_change, del_psi = self.relative_del_residual(res0, trial_plasma_psi)
 
-                # track best solution encountered
-                if rel_change < self.best_relative_change:
-                    self.best_relative_change = 1.0 * rel_change
-                    self.best_psi = np.copy(trial_plasma_psi)
+            # Track improvements after both accepted and reduced updates.
+            if rel_change < self.best_relative_change:
+                self.best_relative_change = 1.0 * rel_change
+                self.best_psi = np.copy(trial_plasma_psi)
 
             self.relative_change = 1.0 * rel_change
             self.norm_rel_change.append(norm_rel_change)

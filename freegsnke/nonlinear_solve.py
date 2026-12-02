@@ -3271,14 +3271,15 @@ class nl_solver:
                     getattr(profiles, self.profiles_param),
                 ]
             )
-        if self.profiles_type == "Lao85":
-            return np.concatenate(
-                (
-                    profiles.alpha[: self.n_profiles_parameters_alpha],
-                    profiles.beta[: self.n_profiles_parameters_beta],
-                )
+        if self.n_profiles_parameters == 0:
+            # non-parametric profiles (e.g. GeneralPprimeFFprime)
+            return np.zeros(0)
+        return np.concatenate(
+            (
+                profiles.alpha[: self.n_profiles_parameters_alpha],
+                profiles.beta[: self.n_profiles_parameters_beta],
             )
-        return np.zeros(0)
+        )
 
     def get_vessel_currents(self, eq: object) -> None:
         """

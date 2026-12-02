@@ -21,6 +21,7 @@ along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -29,17 +30,23 @@ from typing import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
+import numpy.typing as npt
 from scipy.signal import convolve2d
 from threadpoolctl import threadpool_limits
 
 from . import bilinear_interpolation
 from . import nk_solver_H as nk_solver
+from .build_machine import _symmetrise_passive_refinement, build_tokamak_R_and_M
 from .circuit_eq_metal import metal_currents
 from .gradshafranov import GreensBr, GreensdBrdz
 from .GSstaticsolver import NKGSsolver
 from .linear_solve import linear_solver
-from .Myy_builder import Myy_handler
+from .Myy_builder import make_Myy_handler
+from .normal_modes import _validate_passive_reflection
 from .simplified_solve import simplified_solver_J1
+from .up_down_symmetry import _symmetrise_greens, _symmetrise_square_operator
+
+logger = logging.getLogger(__name__)
 
 _parallel_linearization_solver = None
 
@@ -134,6 +141,12 @@ class nl_solver:
         plasma_descriptor_function: Callable[[object], np.ndarray] | None = None,
         mode_selection: str = "coupling",
         n_linearization_workers: int = 1,
+        force_up_down_symmetric: bool = False,
+        passive_reflection_operator: np.ndarray | None = None,
+        remove_odd_passive_modes: bool = True,
+        symmetry_tolerance: float = 1e-8,
+        myy_type: str = "reduced",
+        cache_myy: bool = True,
     ) -> None:
         """
         Initialize the nonlinear solver.
@@ -220,6 +233,32 @@ class nl_solver:
             Additional penalty for collinear terms in nonlinear solver.
         verbose : bool, default=False
             Print diagnostic output during initialization.
+        force_up_down_symmetric : bool, default=False
+            Restrict every Grad-Shafranov solve and plasma-response Jacobian to
+            the even-in-Z subspace. This strict path requires a grid symmetric
+            about Z=0, a symmetric limiter mask, and an even plasma initial
+            condition. Invalid grids and masks are rejected before the machine
+            operators are modified. Retained active circuits must
+            be even. Small residual asymmetries in the machine resistance,
+            inductance, sampled Green functions (``eq._vgreen`` is updated in
+            place, along with any un-mirrored passive filament refinements on
+            ``eq.tokamak``), and metal-plasma coupling are removed by reflection
+            averaging.
+        passive_reflection_operator : ndarray, optional
+            Reflection map for passive currents. Required with
+            ``force_up_down_symmetric=True`` when passive structures are present;
+            by default odd passive modes are removed before plasma coupling is
+            calculated.
+            Use ``prepare_up_down_symmetric_machine`` to infer this map from a
+            standard machine description.
+        remove_odd_passive_modes : bool, default=True
+            Whether to remove odd-in-Z passive modes when
+            ``force_up_down_symmetric=True``. Set False to retain the full
+            passive-mode basis as a reference while still constraining all
+            Grad-Shafranov solves and plasma-response Jacobians to be even.
+        symmetry_tolerance : float, default=1e-8
+            Maximum relative commutator error permitted between passive
+            dynamics and reflection.
         plasma_descriptor_function : Callable[[object], np.ndarray] or None, optional
             Function taking an equilibrium and returning a 1D array of plasma
             descriptors (e.g. shape parameters), whose linear response to the
@@ -229,6 +268,11 @@ class nl_solver:
             Number of worker processes used to build independent ``dIydI`` and
             ``dIydtheta`` columns during initial and later linearisations. A value
             of 1 retains the serial calculation.
+        myy_type: str, default="reduced"
+            Either "reduced" to define Myy over reduced domain in real space, or "fft" to define Myy
+            over the full domain in Fourier space.
+        cache_myy: bool, default=True
+            Controls whether the Myy matrix is cached at initialization or rebuilt for every product.
 
         Raises
         ------
@@ -238,7 +282,6 @@ class nl_solver:
             with `fix_n_vessel_modes` < 0), if `automatic_timestep` is not a pair of
             numbers, or if `n_linearization_workers` is not a positive integer.
         """
-        print("-----")
 
         # grid parameters
         self.nx = eq.nx
@@ -258,6 +301,76 @@ class nl_solver:
         self.n_passive_coils = eq.tokamak.n_coils - eq.tokamak.n_active_coils
         self.coils_order = list(eq.tokamak.coils_dict.keys())
         self.currents_vec = np.zeros(self.n_coils + 1)
+        self.force_up_down_symmetric = force_up_down_symmetric
+        self.remove_odd_passive_modes = remove_odd_passive_modes
+        if (
+            force_up_down_symmetric
+            and self.n_passive_coils
+            and passive_reflection_operator is None
+        ):
+            raise ValueError(
+                "'passive_reflection_operator' is required for symmetric "
+                "evolution with passive structures."
+            )
+        if force_up_down_symmetric:
+            if not np.allclose(eq.Z, -eq.Z[:, ::-1], rtol=0.0, atol=1e-12):
+                raise ValueError(
+                    "Symmetric evolution requires a Z grid symmetric about Z=0: "
+                    "reversing its indices must map each Z coordinate to -Z."
+                )
+            limiter_mask = eq.limiter_handler.mask_inside_limiter
+            if not np.array_equal(limiter_mask, limiter_mask[:, ::-1]):
+                raise ValueError(
+                    "Symmetric evolution requires a limiter mask symmetric "
+                    "about Z=0."
+                )
+            metal_reflection = np.eye(self.n_coils)
+            if self.n_passive_coils:
+                passive_reflection_operator = _validate_passive_reflection(
+                    passive_reflection_operator, self.n_passive_coils
+                )
+                partners = np.argmax(passive_reflection_operator, axis=1)
+                permutation = np.eye(self.n_passive_coils)[partners]
+                if not np.allclose(passive_reflection_operator, permutation):
+                    raise ValueError(
+                        "Passive reflection must permute the physical passive elements."
+                    )
+                passive_reflection_operator = permutation
+                metal_reflection[self.n_active_coils :, self.n_active_coils :] = (
+                    passive_reflection_operator
+                )
+                passive_names = self.coils_order[self.n_active_coils :]
+                pairs = [
+                    (passive_names[i], passive_names[j])
+                    for i, j in enumerate(partners)
+                    if i <= j
+                ]
+                if _symmetrise_passive_refinement(
+                    eq.tokamak.coils, eq.tokamak.coils_dict, pairs
+                ):
+                    build_tokamak_R_and_M(eq.tokamak)
+                    eq._pgreen = eq.tokamak.createPsiGreens(eq.R, eq.Z)
+                    eq._vgreen = eq.tokamak.createPsiGreensVec(eq.R, eq.Z)
+
+            # Reflection-average the machine operators:
+            #   R_sym = (R + S_m R) / 2,
+            #   L_sym = (L + S_m L S_m) / 2,
+            #   G_sym(R, Z) = (G(R, Z) + S_m G(R, -Z)) / 2.
+            # These forms commute with reflection and leave the even and odd
+            # metal-current subspaces dynamically independent.
+            resistance = (
+                eq.tokamak.coil_resist
+                if custom_coil_resist is None
+                else np.asarray(custom_coil_resist)
+            )
+            inductance = (
+                eq.tokamak.coil_self_ind
+                if custom_self_ind is None
+                else np.asarray(custom_self_ind)
+            )
+            custom_coil_resist = 0.5 * (resistance + metal_reflection @ resistance)
+            custom_self_ind = _symmetrise_square_operator(inductance, metal_reflection)
+            eq._vgreen = _symmetrise_greens(eq._vgreen, metal_reflection)
 
         # setting up reduced domain for plasma circuit eq.:
         self.limiter_handler = eq.limiter_handler
@@ -285,23 +398,33 @@ class nl_solver:
 
         # check number of passives
         if self.n_passive_coils < fix_n_vessel_modes:
-            print(
-                f"'fix_n_vessel_modes' ({fix_n_vessel_modes}) exceeds number of passive strucutres ({self.n_passive_coils}), setting 'fix_n_vessel_modes' to {self.n_passive_coils} "
+            logger.warning(
+                "'fix_n_vessel_modes' (%s) exceeds number of passive structures (%s), setting 'fix_n_vessel_modes' to %s",
+                fix_n_vessel_modes,
+                self.n_passive_coils,
+                self.n_passive_coils,
             )
             fix_n_vessel_modes = self.n_passive_coils
 
         # check input eq and profiles are a GS solution
-        print("Checking that the provided 'eq' and 'profiles' are a GS solution...")
+        logger.info(
+            "Checking that the provided 'eq' and 'profiles' are a GS solution..."
+        )
 
         # storing the static solver
         self.NK = GSStaticSolver
+        if self.NK.greenfunc is None:
+            warnings.warn(
+                "The GSStaticSolver provided seems to have been initialized with `cache_greens=False`. "
+                "Evolutive solves without cached greens are discouraged: a heavy performance cost is expected."
+            )
         self.NK.forward_solve(
             eq,
             profiles,
             target_relative_tolerance=target_relative_tolerance_linearization,
             verbose=False,
+            force_up_down_symmetric=self.force_up_down_symmetric,
         )
-        print("-----")
 
         # set internal copy of the equilibrium and profile
         self.eq1 = eq.create_auxiliary_equilibrium()
@@ -312,7 +435,9 @@ class nl_solver:
         self.nIy = np.linalg.norm(self.Iy)
 
         # instantiate the Myy_handler object
-        self.handleMyy = Myy_handler(eq.limiter_handler)
+        self.handleMyy = make_Myy_handler(
+            myy_type, eq.limiter_handler, cache_myy=cache_myy
+        )
 
         # Extract relevant information on the type of profiles function used and on the actual value of associated parameters
         self.get_profiles_values(profiles)
@@ -333,15 +458,14 @@ class nl_solver:
         # prepare for mode selection
         if max_mode_frequency is None:
             self.max_mode_frequency = 1 / (5 * full_timestep)
-            print(
-                "Value of 'max_mode_frequency' has not been provided. Set to",
+            logger.info(
+                "Value of 'max_mode_frequency' has not been provided. Set to %s based on value of 'full_timestep' as provided.",
                 self.max_mode_frequency,
-                "based on value of 'full_timestep' as provided.",
             )
         else:
             self.max_mode_frequency = max_mode_frequency
 
-        print("Instantiating nonlinear solver objects...")
+        logger.info("Instantiating nonlinear solver objects...")
 
         # handles the metal circuit eq, mode properties, and performs the vessel mode decomposition
         self.evol_metal_curr = metal_currents(
@@ -354,12 +478,29 @@ class nl_solver:
             full_timestep=self.dt_step,
             coil_resist=custom_coil_resist,
             coil_self_ind=custom_self_ind,
+            passive_reflection_operator=(
+                passive_reflection_operator if force_up_down_symmetric else None
+            ),
+            remove_odd_passive_modes=remove_odd_passive_modes,
+            symmetry_tolerance=symmetry_tolerance,
         )
         self.n_metal_modes = self.evol_metal_curr.n_independent_vars
+        n_available_passive_modes = self.n_metal_modes - self.n_active_coils
+        if fix_n_vessel_modes > n_available_passive_modes:
+            logger.warning(
+                "'fix_n_vessel_modes' (%s) exceeds the number of available passive modes (%s); setting it to %s.",
+                fix_n_vessel_modes,
+                n_available_passive_modes,
+                n_available_passive_modes,
+            )
+            fix_n_vessel_modes = n_available_passive_modes
 
         # prepare the vectorised green functions of the vessel modes
         self.vessel_modes_greens = (
-            self.evol_metal_curr.normal_modes.normal_modes_greens(eq._vgreen)
+            self.evol_metal_curr.normal_modes.normal_modes_greens(
+                eq._vgreen,
+                self.evol_metal_curr.P if self.force_up_down_symmetric else None,
+            )
         )
         # build full vector of vessel mode currents
         self.build_current_vec(eq, profiles)
@@ -377,10 +518,8 @@ class nl_solver:
         self.starting_dI = target_dIy / mode_coupling_metric
         self.final_dI_record = np.zeros_like(self.starting_dI)
         self.approved_target_dIy = target_dIy * np.ones_like(self.starting_dI)
-        print("done.")
-        print("-----")
 
-        print("Identifying mode selection criteria...")
+        logger.info("Identifying mode selection criteria...")
         if self.n_passive_coils > 0:
             # prepare ndIydI_no_GS for mode selection
             self.build_dIydI_noGS(
@@ -397,18 +536,16 @@ class nl_solver:
                 mode_coupling_masks = None
                 if fix_n_vessel_modes >= 0:
                     fixed_n_timescale_modes = fix_n_vessel_modes
-                    print(
-                        "      'mode_selection=timescale' selected: retaining "
-                        f"the {fix_n_vessel_modes} lowest-frequency passive modes."
+                    logger.info(
+                        "      'mode_selection=timescale' selected: retaining the %s lowest-frequency passive modes.",
+                        fix_n_vessel_modes,
                     )
                 else:
-                    print(
-                        "      'mode_selection=timescale' selected: retaining only "
-                        "passive modes below 'max_mode_frequency'."
+                    logger.info(
+                        "      'mode_selection=timescale' selected: retaining only passive modes below 'max_mode_frequency'."
                     )
-                print(
-                    "      Plasma-coupling metrics are not used for mode selection "
-                    "or subsequent mode removal."
+                logger.info(
+                    "      Plasma-coupling metrics are not used for mode selection or subsequent mode removal."
                 )
             else:
                 # Coupling selection starts from the no-GS response norm. The
@@ -418,8 +555,8 @@ class nl_solver:
 
             if mode_selection == "coupling" and fix_n_vessel_modes >= 0:
                 # select modes based on ndIydI_no_GS up to fix_n_modes exactly
-                print(
-                    f"      'fix_n_vessel_modes' option selected --> passive structure modes that couple most to the strongest passive structure mode are being selected."
+                logger.info(
+                    "      'fix_n_vessel_modes' option selected --> passive structure modes that couple most to the strongest passive structure mode are being selected."
                 )
 
                 if fix_n_vessel_modes > 0:
@@ -444,8 +581,8 @@ class nl_solver:
                 # the number of modes is being fixed:
                 mode_removal = False
             elif mode_selection == "coupling":
-                print(
-                    f"      'threshold_dIy_dI', 'min_dIy_dI', and 'max_mode_frequency' options selected --> passive structure modes are selected according to these thresholds."
+                logger.info(
+                    "      'threshold_dIy_dI', 'min_dIy_dI', and 'max_mode_frequency' options selected --> passive structure modes are selected according to these thresholds."
                 )
                 # select modes based on ndIydI_no_GS using values of threshold_dIy_dI
                 mode_coupling_mask_include = np.concatenate(
@@ -456,11 +593,31 @@ class nl_solver:
                     )
                 )
                 # exclude all modes that couple less than min_dIy_dI
+                odd_passive_mask = (
+                    (
+                        self.evol_metal_curr.normal_modes.passive_mode_parity[
+                            self.evol_metal_curr.available_modes_mask[
+                                self.n_active_coils :
+                            ]
+                        ]
+                        < 0
+                    )
+                    if (
+                        self.force_up_down_symmetric
+                        and not self.remove_odd_passive_modes
+                        and self.evol_metal_curr.normal_modes.passive_mode_parity
+                        is not None
+                    )
+                    else np.zeros(self.n_metal_modes - self.n_active_coils, dtype=bool)
+                )
                 mode_coupling_mask_exclude = np.concatenate(
                     (
                         [True] * self.n_active_coils,
-                        self.ndIydI_no_GS[self.n_active_coils :]
-                        >= min_dIy_dI * strongest_coupling_vessel_mode,
+                        (
+                            self.ndIydI_no_GS[self.n_active_coils :]
+                            >= min_dIy_dI * strongest_coupling_vessel_mode
+                        )
+                        | odd_passive_mask,
                     )
                 )
             if mode_selection == "coupling":
@@ -469,7 +626,7 @@ class nl_solver:
                     mode_coupling_mask_exclude,
                 )
         else:
-            print("      no passive modes present!")
+            logger.info("      no passive modes present!")
 
             # only active coils selected
             mode_coupling_mask_include = [True] * self.n_active_coils
@@ -483,11 +640,9 @@ class nl_solver:
             mode_coupling_masks = None
             fixed_n_timescale_modes = None
 
-        print("-----")
-
-        print(f"Initial mode selection:")
+        logger.info("Initial mode selection:")
         # enact the mode selection
-        self.evol_metal_curr.initialize_for_eig(
+        selected_available_modes = self.evol_metal_curr.initialize_for_eig(
             selected_modes_mask=None,
             mode_coupling_masks=mode_coupling_masks,
             verbose=(mode_selection == "timescale" or fix_n_vessel_modes < 0),
@@ -495,31 +650,36 @@ class nl_solver:
         )
 
         if mode_selection == "coupling" and fix_n_vessel_modes >= 0:
-            print(f"   Active coils")
-            print(
-                f"      total selected = {self.n_active_coils} (out of {self.n_active_coils})"
+            logger.info("   Active coils")
+            logger.info(
+                "      total selected = %d (out of %d)",
+                self.n_active_coils,
+                self.n_active_coils,
             )
-            print(f"   Passive structures")
-            print(f"      {fix_n_vessel_modes} selected using 'fix_n_vessel_modes'")
-            print(
-                f"   Total number of modes = {self.evol_metal_curr.n_independent_vars} ({self.n_active_coils} active coils + {fix_n_vessel_modes} passive structures)"
+            logger.info("   Passive structures")
+            logger.info(
+                "      %s selected using 'fix_n_vessel_modes'", fix_n_vessel_modes
             )
-            print(
-                f"      (Note: some additional modes may be removed after Jacobian calculation if 'mode_removal=True')"
+            logger.info(
+                "   Total number of modes = %d (%d active coils + %s passive structures)",
+                self.evol_metal_curr.n_independent_vars,
+                self.n_active_coils,
+                fix_n_vessel_modes,
             )
-        print("-----")
+            logger.info(
+                "      (Note: some additional modes may be removed after Jacobian calculation if 'mode_removal=True')"
+            )
 
         # this is the number of independent normal mode currents being used
         self.n_metal_modes = self.evol_metal_curr.n_independent_vars
+        self.n_passive_modes = self.n_metal_modes - self.n_active_coils
         self.arange_currents = np.arange(self.n_metal_modes + 1)
         # re-build vector of vessel mode currents after mode selection
         self.build_current_vec(eq, profiles)
 
         # select modes accordingly
-        self.starting_dI = self.starting_dI[self.evol_metal_curr.selected_modes_mask]
-        self.approved_target_dIy = self.approved_target_dIy[
-            self.evol_metal_curr.selected_modes_mask
-        ]
+        self.starting_dI = self.starting_dI[selected_available_modes]
+        self.approved_target_dIy = self.approved_target_dIy[selected_available_modes]
         # add the plasma
         self.starting_dI = np.concatenate(
             (self.starting_dI, [target_dIy * profiles.Ip / plasma_norm_factor])
@@ -674,7 +834,6 @@ class nl_solver:
                 force_core_mask_linearization=force_core_mask_linearization,
                 plasma_descriptor_function=plasma_descriptor_function,
             )
-            print("-----")
 
         # remove passive normal modes that have norm(dIydI) < min_dIy_dI*strongest mode
         if mode_removal:
@@ -683,12 +842,11 @@ class nl_solver:
             selected_modes_mask = ndIydI > min_dIy_dI * max(
                 ndIydI[self.n_active_coils : -1]
             )
-            # force that active coils and plasma are kept
-            actives_and_plasma_mask = (
-                [True] * self.n_active_coils
-                + [False] * (self.n_metal_modes - self.n_active_coils)
-                + [True]
-            )
+            # force that active coils, explicitly retained odd passive modes, and plasma are kept
+            actives_and_plasma_mask = [
+                j < self.n_active_coils or self._is_odd_passive_mode_column(j)
+                for j in range(self.n_metal_modes)
+            ] + [True]
             self.retained_modes_mask = (
                 selected_modes_mask + np.array(actives_and_plasma_mask)
             ).astype(bool)
@@ -715,14 +873,13 @@ class nl_solver:
 
             self.remove_modes(eq, self.retained_modes_mask[:-1])
 
-            print(
-                f"   Re-sizing the Jacobian matrix to account for any removed modes (if required)."
+            logger.info(
+                "   Re-sizing the Jacobian matrix to account for any removed modes (if required)."
             )
-            print("-----")
 
         # check if input equilibrium and associated linearization have an instability, and its timescale
         if automatic_timestep_flag + mode_removal + linearize:
-            print("Stability paramters:")
+            logger.info("Stability parameters:")
             self.linearised_sol.calculate_linear_growth_rate()
             self.linearised_sol.calculate_stability_margin()
             self.calculate_Leuer_parameter()
@@ -730,54 +887,79 @@ class nl_solver:
             if len(self.linearised_sol.growth_rates):
                 self.unstable_mode_deformations()
                 # deformable plasma metrics
-                print(f"   Deformable plasma metrics:")
-                print(f"      Growth rate = {self.linearised_sol.growth_rates} [1/s]")
-                print(
-                    f"      Instability timescale = {self.linearised_sol.instability_timescale} [s]"
+                logger.info("   Deformable plasma metrics:")
+                logger.info(
+                    "      Growth rate = %s [1/s]", self.linearised_sol.growth_rates
                 )
-                print(
-                    f"      Inductive stability margin = {self.linearised_sol.stability_margin}"
+                logger.info(
+                    "      Instability timescale = %s [s]",
+                    self.linearised_sol.instability_timescale,
+                )
+                logger.info(
+                    "      Inductive stability margin = %s",
+                    self.linearised_sol.stability_margin,
                 )
 
                 # rigid plasma metrics
-                print(f"   Rigid plasma metrics:")
-                print(
-                    f"      Leuer parameter (ratio of stabilsing to de-stabilising force gradients):"
+                logger.info("   Rigid plasma metrics:")
+                logger.info(
+                    "      Leuer parameter (ratio of stabilising to de-stabilising force gradients):"
                 )
-                print(
-                    f"          between all metals and all metals = {self.Leuer_metals_stab_over_metals_destab}"
+                logger.info(
+                    "          between all metals and all metals = %s",
+                    self.Leuer_metals_stab_over_metals_destab,
                 )
-                print(
-                    f"          between all metals and active metals = {self.Leuer_metals_stab_over_active_destab}"
+                logger.info(
+                    "          between all metals and active metals = %s",
+                    self.Leuer_metals_stab_over_active_destab,
                 )
-                print(
-                    f"          between passive metals and active metals = {self.Leuer_passive_stab_over_active_destab}"
+                logger.info(
+                    "          between passive metals and active metals = %s",
+                    self.Leuer_passive_stab_over_active_destab,
                 )
 
             else:
-                print(
-                    f"      No unstable modes found: either plasma stable, or more likely, it is Alfven unstable (i.e. needs more stabilisation from coils and passives)."
-                )
-                if fix_n_vessel_modes >= 0:
-                    print(
-                        f"      Try adding more passive modes (by increasing 'fix_n_vessel_modes')."
+                if self.force_up_down_symmetric and self.remove_odd_passive_modes:
+                    logger.info(
+                        "      No unstable modes found in the retained even-in-Z subspace."
+                    )
+                elif self.force_up_down_symmetric:
+                    logger.info(
+                        "      No unstable modes found with the plasma constrained to be even in Z."
                     )
                 else:
-                    print(
-                        f"      Try adding more passive modes (by increasing 'max_mode_frequency' and/or 'threshold_dIy_dI' and/or reducing 'min_dIy_dI'."
+                    logger.warning(
+                        "      No unstable modes found: either plasma stable, or more likely, it is Alfven unstable (i.e. needs more stabilisation from coils and passives)."
                     )
-        print("-----")
+                    if fix_n_vessel_modes >= 0:
+                        logger.warning(
+                            "      Try adding more passive modes (by increasing 'fix_n_vessel_modes')."
+                        )
+                    else:
+                        logger.warning(
+                            "      Try adding more passive modes (by increasing 'max_mode_frequency' and/or 'threshold_dIy_dI' and/or reducing 'min_dIy_dI')."
+                        )
 
         # if automatic_timestep, reset the timestep accordingly,
         # note that this requires having found an instability
-        print("Evolutive solver timestep:")
+        logger.info("Evolutive solver timestep:")
         if automatic_timestep_flag is False:
-            print(
-                f"      Solver timestep 'dt_step' has been set to {self.dt_step} as requested."
+            logger.info(
+                "      Solver timestep 'dt_step' has been set to %s as requested.",
+                self.dt_step,
             )
-            print(
-                f"      Ensure it is smaller than the growth rate else you may find numerical instability in any subsequent evoltuive simulations!"
-            )
+            if self.force_up_down_symmetric and self.remove_odd_passive_modes:
+                logger.info(
+                    "      Odd-in-Z modes are excluded; ensure the timestep resolves the retained even dynamics."
+                )
+            elif self.force_up_down_symmetric:
+                logger.info(
+                    "      The plasma is constrained to be even in Z, but odd passive modes remain in the metal-current basis."
+                )
+            else:
+                logger.info(
+                    "      Ensure it is smaller than the growth rate else you may find numerical instability in any subsequent evolutive simulations!"
+                )
         else:
             if len(self.linearised_sol.growth_rates):
                 dt_step = abs(
@@ -787,15 +969,14 @@ class nl_solver:
                     full_timestep=dt_step,
                     max_internal_timestep=dt_step / automatic_timestep[1],
                 )
-                print(
-                    f"      Solver timestep 'dt_step' has been reset to {self.dt_step} using the growth rate and scaling factors in 'automatic_timestep'."
+                logger.info(
+                    "      Solver timestep 'dt_step' has been reset to %s using the growth rate and scaling factors in 'automatic_timestep'.",
+                    self.dt_step,
                 )
             else:
-                print(
-                    f"      Given no unstable modes found, it is impossible to automatically set the timestep! Please do so manually."
+                logger.warning(
+                    "      Given no unstable modes found, it is impossible to automatically set the timestep! Please do so manually."
                 )
-
-        print("-----")
 
         # text for verbose mode
         self.text_nk_cycle = "This is NK cycle no {nkcycle}."
@@ -860,11 +1041,11 @@ class nl_solver:
             enforcement applied).
         """
 
-        self.dIydI_noGS = np.zeros((len(self.Iy), self.n_coils))
-        self.ndIydI_no_GS = np.zeros(self.n_coils)
-        self.rel_ndIy = np.zeros(self.n_coils)
+        self.dIydI_noGS = np.zeros((len(self.Iy), self.n_metal_modes))
+        self.ndIydI_no_GS = np.zeros(self.n_metal_modes)
+        self.rel_ndIy = np.zeros(self.n_metal_modes)
 
-        for j in range(self.n_coils):
+        for j in range(self.n_metal_modes):
             dIydInoGS, rel_ndIy = self.prepare_build_dIydI_j(
                 j, None, self.approved_target_dIy[j], starting_dI[j], GS=False
             )
@@ -901,6 +1082,58 @@ class nl_solver:
             self.rel_ndIy[j] = rel_ndIy
             self.ndIydI_no_GS[j] = np.linalg.norm(dIydInoGS)
         self.starting_dI = 1.0 * starting_dI
+
+    def _is_odd_passive_mode_column(self, j: int) -> bool:
+        """
+        Return whether independent-current column ``j`` is an odd passive mode.
+
+        Parameters
+        ----------
+        j : int
+            Column index in the retained independent-current basis.
+
+        Returns
+        -------
+        bool
+            True if ``force_up_down_symmetric`` is enabled and column ``j``
+            corresponds to a retained passive mode with odd parity.
+        """
+        if not getattr(self, "force_up_down_symmetric", False):
+            return False
+        if j < self.n_active_coils or j >= self.n_metal_modes:
+            return False
+        parity = self.evol_metal_curr.normal_modes.passive_mode_parity
+        if parity is None:
+            return False
+        retained_full_indices = np.flatnonzero(self.evol_metal_curr.selected_modes_mask)
+        full_mode_index = int(retained_full_indices[j])
+        return bool(parity[full_mode_index - self.n_active_coils] < 0)
+
+    def _project_plasma_vectors_even(self, vectors: npt.ArrayLike) -> np.ndarray:
+        """Apply ``(I + S_y) / 2`` to reduced-domain plasma vectors.
+
+        Parameters
+        ----------
+        vectors : array-like
+            1D plasma vector or 2D matrix of columns defined on the reduced
+            limiter domain.
+
+        Returns
+        -------
+        np.ndarray
+            Even-in-Z projected vector or matrix on the reduced limiter domain.
+        """
+        if not self.force_up_down_symmetric:
+            return vectors
+
+        vectors = np.asarray(vectors)
+        was_vector = vectors.ndim == 1
+        columns = vectors[:, np.newaxis] if was_vector else vectors
+        fields = np.zeros((self.nx, self.ny, columns.shape[1]))
+        fields[self.limiter_handler.mask_inside_limiter] = columns
+        fields = 0.5 * (fields + fields[:, ::-1])
+        projected = fields[self.limiter_handler.mask_inside_limiter]
+        return projected[:, 0] if was_vector else projected
 
     def set_solvers(self) -> None:
         """
@@ -1001,6 +1234,7 @@ class nl_solver:
 
         self.evol_metal_curr.initialize_for_eig(selected_modes_mask)
         self.n_metal_modes = self.evol_metal_curr.n_independent_vars
+        self.n_passive_modes = self.n_metal_modes - self.n_active_coils
         self.extensive_currents_dim = self.n_metal_modes + 1
         self.arange_currents = np.arange(self.n_metal_modes + 1)
         self.currents_vec = np.zeros(self.extensive_currents_dim)
@@ -1154,12 +1388,20 @@ class nl_solver:
                 starting_dtheta[0] * target_dIy[0] / rel_ndIy_0[0]
             )
 
-            if verbose:
-                print("")
-                print("Profile parameter: alpha_m:")
-                print(f"  Initial delta parameter = {starting_dtheta[0]}")
-                print(f"  Initial relative Iy change = {rel_ndIy_0[0]}")
-                print(f"  Final delta parameter = {self.final_dtheta_record[0]}")
+            log_level = logging.INFO if verbose else logging.DEBUG
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: alpha_m:")
+                logger.log(
+                    log_level, "  Initial delta parameter = %s", starting_dtheta[0]
+                )
+                logger.log(
+                    log_level, "  Initial relative Iy change = %s", rel_ndIy_0[0]
+                )
+                logger.log(
+                    log_level,
+                    "  Final delta parameter = %s",
+                    self.final_dtheta_record[0],
+                )
 
             # vary alpha_n
             self.check_and_change_profiles(
@@ -1184,12 +1426,19 @@ class nl_solver:
                 starting_dtheta[1] * target_dIy[1] / rel_ndIy_0[1]
             )
 
-            if verbose:
-                print("")
-                print("Profile parameter: alpha_n:")
-                print(f"  Initial delta parameter = {starting_dtheta[1]}")
-                print(f"  Initial relative Iy change = {rel_ndIy_0[1]}")
-                print(f"  Final delta parameter = {self.final_dtheta_record[1]}")
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: alpha_n:")
+                logger.log(
+                    log_level, "  Initial delta parameter = %s", starting_dtheta[1]
+                )
+                logger.log(
+                    log_level, "  Initial relative Iy change = %s", rel_ndIy_0[1]
+                )
+                logger.log(
+                    log_level,
+                    "  Final delta parameter = %s",
+                    self.final_dtheta_record[1],
+                )
 
             # vary paxis, betap or Beta0
             self.check_and_change_profiles(
@@ -1215,12 +1464,19 @@ class nl_solver:
                 starting_dtheta[2] * target_dIy[2] / rel_ndIy_0[2]
             )
 
-            if verbose:
-                print("")
-                print(f"Profile parameter: {self.profiles_param}:")
-                print(f"  Initial delta parameter = {starting_dtheta[2]}")
-                print(f"  Initial relative Iy change = {rel_ndIy_0[2]}")
-                print(f"  Final delta parameter = {self.final_dtheta_record[2]}")
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: %s:", self.profiles_param)
+                logger.log(
+                    log_level, "  Initial delta parameter = %s", starting_dtheta[2]
+                )
+                logger.log(
+                    log_level, "  Initial relative Iy change = %s", rel_ndIy_0[2]
+                )
+                logger.log(
+                    log_level,
+                    "  Final delta parameter = %s",
+                    self.final_dtheta_record[2],
+                )
 
             # reset profiles in profiles1 and profiles2 objects
             self.check_and_change_profiles(
@@ -1290,12 +1546,20 @@ class nl_solver:
                     starting_dtheta[i] * target_dIy[i] / rel_ndIy_0[i]
                 )
 
-                if verbose:
-                    print("")
-                    print(f"Profile parameter: alpha_{i}:")
-                    print(f"  Initial delta parameter = {starting_dtheta[i]}")
-                    print(f"  Initial relative Iy change = {rel_ndIy_0[i]}")
-                    print(f"  Final delta parameter = {self.final_dtheta_record[i]}")
+                log_level = logging.INFO if verbose else logging.DEBUG
+                if logger.isEnabledFor(log_level):
+                    logger.log(log_level, "Profile parameter: alpha_%s:", i)
+                    logger.log(
+                        log_level, "  Initial delta parameter = %s", starting_dtheta[i]
+                    )
+                    logger.log(
+                        log_level, "  Initial relative Iy change = %s", rel_ndIy_0[i]
+                    )
+                    logger.log(
+                        log_level,
+                        "  Final delta parameter = %s",
+                        self.final_dtheta_record[i],
+                    )
 
             # for each beta coefficient
             beta_base = profiles.beta.copy()
@@ -1335,17 +1599,23 @@ class nl_solver:
                     / rel_ndIy_0[i + self.n_profiles_parameters_alpha]
                 )
 
-                if verbose:
-                    print("")
-                    print(f"Profile parameter: beta_{i}:")
-                    print(
-                        f"  Initial delta parameter = {starting_dtheta[i + self.n_profiles_parameters_alpha]}"
+                log_level = logging.INFO if verbose else logging.DEBUG
+                if logger.isEnabledFor(log_level):
+                    logger.log(log_level, "Profile parameter: beta_%s:", i)
+                    logger.log(
+                        log_level,
+                        "  Initial delta parameter = %s",
+                        starting_dtheta[i + self.n_profiles_parameters_alpha],
                     )
-                    print(
-                        f"  Initial relative Iy change = {rel_ndIy_0[i + self.n_profiles_parameters_alpha]}"
+                    logger.log(
+                        log_level,
+                        "  Initial relative Iy change = %s",
+                        rel_ndIy_0[i + self.n_profiles_parameters_alpha],
                     )
-                    print(
-                        f"  Final delta parameter = {self.final_dtheta_record[i + self.n_profiles_parameters_alpha]}"
+                    logger.log(
+                        log_level,
+                        "  Final delta parameter = %s",
+                        self.final_dtheta_record[i + self.n_profiles_parameters_alpha],
                     )
 
                 # reset profiles in profiles1 and profiles2 objects
@@ -1435,12 +1705,15 @@ class nl_solver:
             dIydtheta[:, 0] = dIy_1 / final_theta[0]
             dv = plasma_descriptor_function(self.eq2) - self.initial_plasma_descriptors
             dvdtheta[:, 0] = dv / final_theta[0]
-            if verbose:
-                print("")
-                print(f"Profile parameter: alpha_m:")
-                print(f"  Final relative Iy change = {rel_ndIy[0]}")
-                print(
-                    f"  Initial vs. Final GS residual: {self.NK.initial_rel_residual} vs. {self.NK.relative_change}"
+            log_level = logging.INFO if verbose else logging.DEBUG
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: alpha_m:")
+                logger.log(log_level, "  Final relative Iy change = %s", rel_ndIy[0])
+                logger.log(
+                    log_level,
+                    "  Initial vs. Final GS residual: %s vs. %s",
+                    self.NK.initial_rel_residual,
+                    self.NK.relative_change,
                 )
 
             # vary alpha_n
@@ -1459,12 +1732,14 @@ class nl_solver:
             dIydtheta[:, 1] = dIy_1 / final_theta[1]
             dv = plasma_descriptor_function(self.eq2) - self.initial_plasma_descriptors
             dvdtheta[:, 1] = dv / final_theta[1]
-            if verbose:
-                print("")
-                print(f"Profile parameter: alpha_n:")
-                print(f"  Final relative Iy change = {rel_ndIy[1]}")
-                print(
-                    f"  Initial vs. Final GS residual: {self.NK.initial_rel_residual} vs. {self.NK.relative_change}"
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: alpha_n:")
+                logger.log(log_level, "  Final relative Iy change = %s", rel_ndIy[1])
+                logger.log(
+                    log_level,
+                    "  Initial vs. Final GS residual: %s vs. %s",
+                    self.NK.initial_rel_residual,
+                    self.NK.relative_change,
                 )
 
             # vary paxis, betap or Beta0
@@ -1484,12 +1759,14 @@ class nl_solver:
             dIydtheta[:, 2] = dIy_1 / final_theta[2]
             dv = plasma_descriptor_function(self.eq2) - self.initial_plasma_descriptors
             dvdtheta[:, 2] = dv / final_theta[2]
-            if verbose:
-                print("")
-                print(f"Profile parameter: {self.profiles_param}:")
-                print(f"  Final relative Iy change = {rel_ndIy[2]}")
-                print(
-                    f"  Initial vs. Final GS residual: {self.NK.initial_rel_residual} vs. {self.NK.relative_change}"
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "Profile parameter: %s:", self.profiles_param)
+                logger.log(log_level, "  Final relative Iy change = %s", rel_ndIy[2])
+                logger.log(
+                    log_level,
+                    "  Initial vs. Final GS residual: %s vs. %s",
+                    self.NK.initial_rel_residual,
+                    self.NK.relative_change,
                 )
 
             # reset profiles in profiles1 and profiles2 objects
@@ -1530,12 +1807,17 @@ class nl_solver:
                     - self.initial_plasma_descriptors
                 )
                 dvdtheta[:, i] = dv / final_theta[i]
-                if verbose:
-                    print("")
-                    print(f"Profile parameter: alpha_{i}:")
-                    print(f"  Final relative Iy change = {rel_ndIy[i]}")
-                    print(
-                        f"  Initial vs. Final GS residual: {self.NK.initial_rel_residual} vs. {self.NK.relative_change}"
+                log_level = logging.INFO if verbose else logging.DEBUG
+                if logger.isEnabledFor(log_level):
+                    logger.log(log_level, "Profile parameter: alpha_%s:", i)
+                    logger.log(
+                        log_level, "  Final relative Iy change = %s", rel_ndIy[i]
+                    )
+                    logger.log(
+                        log_level,
+                        "  Initial vs. Final GS residual: %s vs. %s",
+                        self.NK.initial_rel_residual,
+                        self.NK.relative_change,
                     )
 
             # for each beta coefficient
@@ -1573,14 +1855,19 @@ class nl_solver:
                     dv / final_theta[i + self.n_profiles_parameters_alpha]
                 )
 
-                if verbose:
-                    print("")
-                    print(f"Profile parameter: beta_{i}:")
-                    print(
-                        f"  Final relative Iy change = {rel_ndIy[i + self.n_profiles_parameters_alpha]}"
+                log_level = logging.INFO if verbose else logging.DEBUG
+                if logger.isEnabledFor(log_level):
+                    logger.log(log_level, "Profile parameter: beta_%s:", i)
+                    logger.log(
+                        log_level,
+                        "  Final relative Iy change = %s",
+                        rel_ndIy[i + self.n_profiles_parameters_alpha],
                     )
-                    print(
-                        f"  Initial vs. Final GS residual: {self.NK.initial_rel_residual} vs. {self.NK.relative_change}"
+                    logger.log(
+                        log_level,
+                        "  Initial vs. Final GS residual: %s vs. %s",
+                        self.NK.initial_rel_residual,
+                        self.NK.relative_change,
                     )
 
             # reset profiles in profiles1 and profiles2 objects
@@ -1643,6 +1930,10 @@ class nl_solver:
         rel_ndIy : float
             Relative norm of the induced change in Iy, normalized by self.nIy.
         """
+        if self._is_odd_passive_mode_column(j):
+            self._reset_linearization_solve_state()
+            self.final_dI_record[j] = starting_dI
+            return np.zeros_like(self.Iy), 0.0
 
         current_ = np.copy(self.currents_vec)
         current_[j] += starting_dI
@@ -1661,6 +1952,7 @@ class nl_solver:
             )
 
         dIy_0 = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
+        dIy_0 = self._project_plasma_vectors_even(dIy_0)
 
         rel_ndIy_0 = np.linalg.norm(dIy_0) / self.nIy
         final_dI = starting_dI * target_dIy / rel_ndIy_0
@@ -1875,6 +2167,24 @@ class nl_solver:
             diagnostics.
         """
         this_target_dIy = float(self.approved_target_dIy[j])
+        if self._is_odd_passive_mode_column(j):
+            starting_dI = float(self.starting_dI[j])
+            self.final_dI_record[j] = starting_dI
+            self.current_at_last_linearization[j] = self.currents_vec[j]
+            return (
+                j,
+                np.zeros_like(self.Iy),
+                np.copy(self.eq1.psi()),
+                np.zeros(2),
+                np.zeros_like(self.initial_plasma_descriptors, dtype=float),
+                starting_dI,
+                starting_dI,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                float(self.current_at_last_linearization[j]),
+            )
         dIydIj, ndIy = self.prepare_build_dIydI_j(
             j,
             target_relative_tolerance_linearization,
@@ -2304,10 +2614,10 @@ class nl_solver:
                     )
                 else:
                     reused_starting_dI = self.update_starting_dI()
-                print(
-                    f"Building the {self.plasma_domain_size} x {self.n_metal_modes + 1} Jacobian (dIy/dI)",
-                    "of plasma current density (inside the LCFS)",
-                    "with respect to all metal currents and the total plasma current.",
+                logger.info(
+                    "Building the %s x %s Jacobian (dIy/dI) of plasma current density (inside the LCFS) with respect to all metal currents and the total plasma current.",
+                    self.plasma_domain_size,
+                    self.n_metal_modes + 1,
                 )
 
                 self.dIydI = np.zeros((self.plasma_domain_size, self.n_metal_modes + 1))
@@ -2340,16 +2650,22 @@ class nl_solver:
                     relative_change,
                     current_at_last_linearization,
                 ) in column_results:
-                    if verbose:
-                        print("")
-                        print(f"Mode: {j}")
-                        print(f"  Initial delta_current = {starting_dI}")
-                        print(f"  Initial relative Iy change = {ndIy}")
-                        print(f"  Final delta_current = {final_dI}")
-                        print("")
-                        print(f"  Final relative Iy change = {rel_ndIy}")
-                        print(
-                            f"  Initial vs. Final GS residual: {initial_rel_residual} vs. {relative_change}"
+                    log_level = logging.INFO if verbose else logging.DEBUG
+                    if logger.isEnabledFor(log_level):
+                        logger.log(log_level, "Mode: %s", j)
+                        logger.log(
+                            log_level, "  Initial delta_current = %s", starting_dI
+                        )
+                        logger.log(log_level, "  Initial relative Iy change = %s", ndIy)
+                        logger.log(log_level, "  Final delta_current = %s", final_dI)
+                        logger.log(
+                            log_level, "  Final relative Iy change = %s", rel_ndIy
+                        )
+                        logger.log(
+                            log_level,
+                            "  Initial vs. Final GS residual: %s vs. %s",
+                            initial_rel_residual,
+                            relative_change,
                         )
 
                     self.dIydI[:, j] = dIydIj
@@ -2373,16 +2689,19 @@ class nl_solver:
             self.dIydI_ICs = np.copy(self.dIydI)
             self.dRZdI_ICs = None
 
+        self.dIydI = self._project_plasma_vectors_even(self.dIydI)
+        self.dIydI_ICs = np.copy(self.dIydI)
+
         # compose the vector of initial delta_theta (profile parameters) to be used for the finite difference calculation
         # - this uses the variation to Jtor caused by the parameter's contribution to the change in poloidal flux, ignoring the response of the plasma
 
         # build/update dIydtheta
         if dIydtheta is None and force_core_mask_linearization is False:
             if self.dIydtheta_ICs is None:
-                print(
-                    f"Building the {self.plasma_domain_size} x {self.n_profiles_parameters} Jacobian (dIy/dtheta)",
-                    "of plasma current density (inside the LCFS)",
-                    "with respect to all plasma current density profile parameters within Jtor.",
+                logger.info(
+                    "Building the %s x %s Jacobian (dIy/dtheta) of plasma current density (inside the LCFS) with respect to all plasma current density profile parameters within Jtor.",
+                    self.plasma_domain_size,
+                    self.n_profiles_parameters,
                 )
 
                 self.dIydtheta = np.zeros(
@@ -2426,13 +2745,23 @@ class nl_solver:
                     self.final_dtheta_record[j] = (
                         self.starting_dtheta[j] * self.approved_target_dtheta[j] / ndIy
                     )
-                    if verbose:
-                        print("")
-                        print(f"Profile parameter: {self._profile_parameter_name(j)}:")
-                        print(f"  Initial delta parameter = {self.starting_dtheta[j]}")
-                        print(f"  Initial relative Iy change = {ndIy}")
-                        print(
-                            f"  Final delta parameter = {self.final_dtheta_record[j]}"
+                    log_level = logging.INFO if verbose else logging.DEBUG
+                    if logger.isEnabledFor(log_level):
+                        logger.log(
+                            log_level,
+                            "Profile parameter: %s:",
+                            self._profile_parameter_name(j),
+                        )
+                        logger.log(
+                            log_level,
+                            "  Initial delta parameter = %s",
+                            self.starting_dtheta[j],
+                        )
+                        logger.log(log_level, "  Initial relative Iy change = %s", ndIy)
+                        logger.log(
+                            log_level,
+                            "  Final delta parameter = %s",
+                            self.final_dtheta_record[j],
                         )
 
                 if (
@@ -2455,15 +2784,21 @@ class nl_solver:
                     ) in column_results:
                         self.dIydtheta[:, j] = column
                         self.dvdtheta[:, j] = descriptor_column
-                        if verbose:
-                            print("")
-                            print(
-                                f"Profile parameter: {self._profile_parameter_name(j)}:"
+                        log_level = logging.INFO if verbose else logging.DEBUG
+                        if logger.isEnabledFor(log_level):
+                            logger.log(
+                                log_level,
+                                "Profile parameter: %s:",
+                                self._profile_parameter_name(j),
                             )
-                            print(f"  Final relative Iy change = {rel_ndIy}")
-                            print(
-                                "  Initial vs. Final GS residual: "
-                                f"{initial_rel_residual} vs. {relative_change}"
+                            logger.log(
+                                log_level, "  Final relative Iy change = %s", rel_ndIy
+                            )
+                            logger.log(
+                                log_level,
+                                "  Initial vs. Final GS residual: %s vs. %s",
+                                initial_rel_residual,
+                                relative_change,
                             )
 
                 else:
@@ -2472,21 +2807,25 @@ class nl_solver:
                 self.dIydtheta_ICs = np.copy(self.dIydtheta)
 
                 if plasma_descriptor_function is not None:
-                    print(
-                        f"Built the {len(self.initial_plasma_descriptors)} x {self.n_metal_modes + 1} Jacobian (ds/dI)",
-                        "of plasma descriptors",
-                        "with respect to all metal currents and the total plasma current.",
+                    logger.info(
+                        "Built the %s x %s Jacobian (ds/dI) of plasma descriptors with respect to all metal currents and the total plasma current.",
+                        len(self.initial_plasma_descriptors),
+                        self.n_metal_modes + 1,
                     )
-                    print(
-                        f"Built the {len(self.initial_plasma_descriptors)} x {self.n_profiles_parameters} Jacobian (ds/dtheta)",
-                        "of plasma descriptors",
-                        "with respect to all plasma current density profile parameters within Jtor.",
+                    logger.info(
+                        "Built the %s x %s Jacobian (ds/dtheta) of plasma descriptors with respect to all plasma current density profile parameters within Jtor.",
+                        len(self.initial_plasma_descriptors),
+                        self.n_profiles_parameters,
                     )
 
             else:
                 self.dIydtheta = np.copy(self.dIydtheta_ICs)
         else:
             self.dIydtheta = dIydtheta
+            self.dIydtheta_ICs = np.copy(self.dIydtheta)
+
+        if self.dIydtheta is not None:
+            self.dIydtheta = self._project_plasma_vectors_even(self.dIydtheta)
             self.dIydtheta_ICs = np.copy(self.dIydtheta)
 
     def set_plasma_resistivity(self, plasma_resistivity: float) -> None:
@@ -2773,12 +3112,14 @@ class nl_solver:
         self.get_vessel_currents(eq)
 
         # transforms in normal modes (including truncation)
-        self.currents_vec[: self.n_metal_modes] = self.evol_metal_curr.IvesseltoId(
+        mode_currents = self.evol_metal_curr.IvesseltoId(
             Ivessel=self.vessel_currents_vec
         )
 
-        # extracts total plasma current value
-        self.currents_vec[-1] = profiles.Ip / self.plasma_norm_factor
+        # append the total plasma current value
+        self.currents_vec = np.concatenate(
+            (mode_currents, [profiles.Ip / self.plasma_norm_factor])
+        )
 
         # this is currents_vec(t-dt):
         self.currents_vec_m1 = np.copy(self.currents_vec)
@@ -2793,6 +3134,7 @@ class nl_solver:
         force_core_mask_linearization: bool = False,
         verbose: bool = False,
         plasma_descriptor_function: Callable[[object], np.ndarray] | None = None,
+        cache_myy: bool | None = None,
     ) -> None:
         """
         Initialize the dynamics solver from a given equilibrium and plasma profiles.
@@ -2830,6 +3172,11 @@ class nl_solver:
         plasma_descriptor_function : Callable[[object], np.ndarray] or None, optional
             Function returning the 1D array of plasma descriptors of an equilibrium.
             Defaults to ``self.plasma_descriptor_function``.
+        cache_myy: bool, default=None
+            Used to change the caching behavior of Myy: if `True`, will (re)compute the Myy matrix and make it
+            so that it is calculated and cached only when its value changes. If `False`, the Myy matrix will be
+            discarded (if it had been cached previously) and will be recalculated every time a product with Myy
+            is computed. If None, no action is taken and whatever behavior was preset is preserved.
 
         Notes
         -----
@@ -2875,6 +3222,7 @@ class nl_solver:
             self.profiles1,
             target_relative_tolerance=target_relative_tolerance_linearization,
             suppress=True,
+            force_up_down_symmetric=self.force_up_down_symmetric,
         )
 
         # self.eq2 and self.profiles2 are used as auxiliary objects when solving for the dynamics
@@ -2917,6 +3265,8 @@ class nl_solver:
         )
 
         # set Myy matrix in place through the handling object
+
+        self.handleMyy.update_caching_behavior(cache_myy)
         self.handleMyy.force_build_Myy(self.hatIy)
 
         # transfer linearization to linear solver:
@@ -2947,8 +3297,8 @@ class nl_solver:
 
         """
 
-        if verbose:
-            print("Relinearising around the current plasma")
+        log_level = logging.INFO if verbose else logging.DEBUG
+        logger.log(log_level, "Relinearising around the current plasma")
 
         # create and store auxiliary copies of eq and profiles
         original_eq1 = self.eq1.create_auxiliary_equilibrium()
@@ -3080,9 +3430,10 @@ class nl_solver:
         else:
             self.eq1.set_plasma_psi(self.trial_plasma_psi)
             self.profiles1.Ip = self.trial_currents[-1] * self.plasma_norm_factor
-            self.tokamak_psi = self.eq1.tokamak.calcPsiFromGreens(
-                pgreen=self.eq1._pgreen
-            )
+            if self.force_up_down_symmetric:
+                self.tokamak_psi = self.eq1.tokamak.getPsitokamak(self.eq1._vgreen)
+            else:
+                self.tokamak_psi = self.eq1.tokamak.calcPsiFromGreens(self.eq1._pgreen)
             self.profiles1.Jtor(
                 self.eqR, self.eqZ, self.tokamak_psi + self.trial_plasma_psi
             )
@@ -3160,6 +3511,7 @@ class nl_solver:
             self.profiles2,
             target_relative_tolerance=rtol_NK,
             suppress=True,
+            force_up_down_symmetric=self.force_up_down_symmetric,
         )
 
     def make_blended_hatIy_(self, hatIy1: np.ndarray, blend: float) -> None:
@@ -3719,6 +4071,13 @@ class nl_solver:
                 "The flag 'no_GS' can only be True when 'linear_only=True'."
             )
 
+        if not linear_only and not self.handleMyy.cache_myy:
+            warnings.warn(
+                "Non-linear solves without cached Myy are discouraged: a heavy performance cost is expected.\t"
+                "Consider setting `cache_myy=True` when creating the nonlinear solver or when calling `initialize_from_ICs`, "
+                "or alternatively, set `linear_only=True` when creating the nlstepper."
+            )
+
         # evaluate whether relinearisation criterion met or not
         relinearise = False
         self.relinearise_criteria = 0.0
@@ -3760,21 +4119,23 @@ class nl_solver:
                 relinearise = self.relinearise_criteria >= relinearise_threshold
 
         if linear_only and relinearise:
-            print("Re-linearising around current equilibrium!")
+            logger.info("Re-linearising around current equilibrium!")
             # before relinearisation we need to solve GS to update the eq object and obtain new plasma descriptors
             if no_GS:
                 self.assign_currents_solve_GS(self.trial_currents, 1e-7)
                 # sync eq1/profiles1 to the trial solution for relinearise() to use,
                 # without completing a timestep (this is not a real time advancement)
                 self.assign_trial_solution_state(from_linear=True)
-                print(
-                    f"   Absolute relinearisation criteria change = {np.round(self.relinearise_criteria, 3)} "
-                    f"(threshold = {np.round(relinearise_threshold, 3)}) "
+                logger.info(
+                    "   Absolute relinearisation criteria change = %s (threshold = %s)",
+                    np.round(self.relinearise_criteria, 3),
+                    np.round(relinearise_threshold, 3),
                 )
             else:
-                print(
-                    f"   Relative relinearisation criteria change = {np.round(self.relinearise_criteria * 100, 3)}% "
-                    f"(threshold = {np.round(relinearise_threshold * 100, 3)}%) "
+                logger.info(
+                    "   Relative relinearisation criteria change = %s%% (threshold = %s%%)",
+                    np.round(self.relinearise_criteria * 100, 3),
+                    np.round(relinearise_threshold * 100, 3),
                 )
             self.relinearise(verbose=verbose)
 
@@ -3833,10 +4194,9 @@ class nl_solver:
             # assign currents and plasma flux to self.currents_vec, self.eq1 and self.profiles1 and complete step
             self.step_complete_assign(working_relative_tol_GS, from_linear=True)
             if myy_flag:
-                print(
-                    "The plasma used for calculating the adopted linearization and the plasma in this evolution have departed by more than",
+                logger.warning(
+                    "The plasma used for calculating the adopted linearization and the plasma in this evolution have departed by more than %s domain pixels. The linearization may not be accurate.",
                     self.handleMyy.tolerance,
-                    "domain pixels. The linearization may not be accurate.",
                 )
 
             # when not solving GS, evolve the plasma descriptors
@@ -3858,9 +4218,10 @@ class nl_solver:
         else:
             # seek solution of the full nonlinear problem
 
+            log_level = logging.INFO if verbose else logging.DEBUG
+
             if myy_flag:
-                if verbose:
-                    print("The Myy matrix is being recalculated.")
+                logger.log(log_level, "The Myy matrix is being recalculated.")
                 # recalculate Myy
                 self.handleMyy.force_build_Myy(self.hatIy)
 
@@ -3882,12 +4243,11 @@ class nl_solver:
 
             args_nk = [active_voltage_vec, self.rtol_NK]
 
-            if verbose:
-                print("starting numerical solve:")
-                print(
-                    "max(residual on current eqs) =",
+            if logger.isEnabledFor(log_level):
+                logger.log(
+                    log_level,
+                    "starting numerical solve: max(residual on current eqs) = %s mean(residual on current eqs) = %s",
                     np.amax(rel_curr_res),
-                    "mean(residual on current eqs) =",
                     np.mean(rel_curr_res),
                 )
             log = []
@@ -3896,16 +4256,20 @@ class nl_solver:
             iterations = 0
 
             while control and (iterations < max_solving_iterations):
-                if verbose:
+                if logger.isEnabledFor(log_level):
                     for _ in log:
-                        print(_)
+                        logger.log(log_level, "%s", _)
 
                 log = [self.text_nk_cycle.format(nkcycle=iterations)]
 
                 # update plasma flux if trial_currents and plasma_flux exceedingly far from GS solution
                 if control_GS:
                     self.NK.forward_solve(
-                        self.eq2, self.profiles2, self.rtol_NK, suppress=True
+                        self.eq2,
+                        self.profiles2,
+                        self.rtol_NK,
+                        suppress=True,
+                        force_up_down_symmetric=self.force_up_down_symmetric,
                     )
                     self.trial_plasma_psi *= 1 - blend_GS
                     self.trial_plasma_psi += blend_GS * self.eq2.plasma_psi
@@ -4012,21 +4376,27 @@ class nl_solver:
             # convergence checks succeeded, complete step
             self.step_complete_assign(working_relative_tol_GS)
 
-            # if max_iterations exceeded, print warning
+            # if max_iterations exceeded, log warning
             if iterations >= max_solving_iterations:
-                print(f"Forward evolutive solve DID NOT CONVERGE.")
+                logger.warning("Forward evolutive solve DID NOT CONVERGE.")
                 self.converged = False
             else:
-                print(f"Forward evolutive solve SUCCESS.")
+                logger.info("Forward evolutive solve SUCCESS.")
                 self.converged = True
-            print(
-                f"   Last max. relative currents change: {np.max(rel_curr_res):.2e} (vs. requested {target_relative_tol_currents:.2e})."
+            logger.info(
+                "   Last max. relative currents change: %.2e (vs. requested %.2e).",
+                np.max(rel_curr_res),
+                target_relative_tol_currents,
             )
-            print(
-                f"   Last max. relative flux change: {np.max(r_res_GS):.2e} (vs. requested {target_relative_tol_GS:.2e})."
+            logger.info(
+                "   Last max. relative flux change: %.2e (vs. requested %.2e).",
+                np.max(r_res_GS),
+                target_relative_tol_GS,
             )
-            print(
-                f"   Iterations taken: {int(iterations)}/{int(max_solving_iterations)}."
+            logger.info(
+                "   Iterations taken: %d/%d.",
+                int(iterations),
+                int(max_solving_iterations),
             )
 
     def unstable_mode_deformations(

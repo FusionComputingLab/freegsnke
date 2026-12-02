@@ -28,6 +28,7 @@ along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable
 
 import numpy as np
@@ -38,13 +39,15 @@ from scipy.sparse.linalg import factorized
 from .gradshafranov import GSsparse, GSsparse4thOrder
 from .gs_solver import GSSolver
 
+logger = logging.getLogger(__name__)
+
 
 class MGDirect:
     # This LU solver is kept because it is more convenient in multigrid solvers, it should not be used
     # as a standalone LU solver
     """Direct sparse-LU solve used at the coarsest multigrid level."""
 
-    def __init__(self, A: spmatrix) -> None:
+    def __init__(self, A: spmatrix, order: int | None = None) -> None:
         """
         Initialise solver by LU-factorising the matrix.
 
@@ -52,9 +55,12 @@ class MGDirect:
         ----------
         A : scipy.sparse matrix
             The matrix to solve.
+        order : int
+            The order of the internal sparse solver (2 or 4).
         """
 
         self.solver = factorized(A.tocsc())  # LU decompose
+        self.order = order
 
     def solve(self, x: np.ndarray, b: np.ndarray) -> np.ndarray:
         """
@@ -106,6 +112,7 @@ class MGJacobi:
         ncycle: int = 4,
         niter: int = 10,
         subsolver: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+        order: int | None = None,
     ) -> None:
         """
         Initialise solver.
@@ -121,6 +128,8 @@ class MGJacobi:
         subsolver : callable or None, optional
             Operator ``subsolver(x, b)`` at lower resolution, used for the coarse-grid
             correction. If None, only Jacobi smoothing is applied.
+        order : int
+            The order of the internal sparse solver (2 or 4).
         """
         self.A = A
         self.diag = A.diagonal()
@@ -130,6 +139,8 @@ class MGJacobi:
 
         self.sub_b = None
         self.xupdate = None
+
+        self.order = order
 
     def solve(
         self,
@@ -293,6 +304,7 @@ def createMultigridSolver(
         ncycle=ncycle,
         niter=niter,
         direct=direct,
+        order=order,
     )
 
     return mg_solver
@@ -306,6 +318,7 @@ def createVcycle(
     ncycle: int = 1,
     niter: int = 10,
     direct: bool = True,
+    order: int = 4,
 ) -> MGJacobi | MGDirect:
     """
     Create a hierarchy of solvers in a multigrid V-cycle.
@@ -326,6 +339,8 @@ def createVcycle(
         Number of Jacobi iterations per level.
     direct : bool, optional
         If True, the lowest level uses a direct solver.
+    order : int
+        The order of the internal sparse solver (2 or 4).
 
     Returns
     -------
@@ -350,15 +365,15 @@ def createVcycle(
         # Create the sparse matrix
         A = generator(nx, ny)
         # Create the solver
-        return MGJacobi(A, niter=niter, subsolver=subsolver, ncycle=ncycle)
+        return MGJacobi(A, niter=niter, subsolver=subsolver, ncycle=ncycle, order=order)
 
     # At lowest level
 
     # Create the sparse matrix
     A = generator(nx, ny)
     if direct:
-        return MGDirect(A)
-    return MGJacobi(A, niter=niter, ncycle=ncycle, subsolver=None)
+        return MGDirect(A, order=order)
+    return MGJacobi(A, niter=niter, ncycle=ncycle, subsolver=None, order=order)
 
 
 def smoothJacobi(
@@ -622,19 +637,13 @@ def smoothMG(
         The solution after `ncycle` V-cycles.
     """
     error = b - A(x, dx, dy)
-    print("Starting max residual: %e" % (max(abs(error)),))
+    logger.info("Starting max residual: %e", max(abs(error)))
 
     for c in range(ncycle):
         x = smoothVcycle(A, x, b, dx, dy, niter, sublevels)
 
         error = b - A(x, dx, dy)
-        print(
-            "Cycle %d : %e"
-            % (
-                c,
-                max(abs(error)),
-            )
-        )
+        logger.info("Cycle %d : %e", c, max(abs(error)))
     return x
 
 
@@ -792,11 +801,11 @@ if __name__ == "__main__":
         x, x2 = x2, x  # Swap arrays
 
         error = rhs - A(x, dx, dy)
-        print("%d : %e" % (i, max(abs(error))))
+        logger.info("%d : %e", i, max(abs(error)))
 
     ################ MULTIGRID SOLVER #######################
 
-    print("Python multigrid solver")
+    logger.info("Python multigrid solver")
 
     x = zeros([nx, ny])
 
@@ -805,12 +814,12 @@ if __name__ == "__main__":
     end = timer()
 
     error = rhs - A(x, dx, dy)
-    print("Max error : {0}".format(max(abs(error))))
-    print("Run time  : {0} seconds".format(end - start))
+    logger.info("Max error : %s", max(abs(error)))
+    logger.info("Run time  : %s seconds", end - start)
 
     ################ SPARSE MATRIX ##########################
 
-    print("Sparse matrix solver")
+    logger.info("Sparse matrix solver")
 
     x2 = zeros([nx, ny])
 
@@ -831,14 +840,12 @@ if __name__ == "__main__":
     end = timer()
 
     error = rhs - A(x2, dx, dy)
-    print("Max error : {0}".format(max(abs(error))))
-    print(
-        "Setup time: {0}, run time: {1} seconds".format(
-            start_solve - start, end - start_solve
-        )
+    logger.info("Max error : %s", max(abs(error)))
+    logger.info(
+        "Setup time: %s, run time: %s seconds", start_solve - start, end - start_solve
     )
 
-    print("Values: {0}, {1}".format(x2[10, 20], x[10, 20]))
+    logger.info("Values: %s, %s", x2[10, 20], x[10, 20])
 
     f = plt.figure()
     # plt.contourf(x)

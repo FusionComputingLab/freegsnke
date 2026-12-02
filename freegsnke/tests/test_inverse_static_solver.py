@@ -132,6 +132,8 @@ def test_inverse_static_diverted_solve_regression(diverted_inverse_case):
         l2_reg=np.array([1e-12] * 10 + [1e-6]),
     )
 
+    assert np.isfinite(solver.relative_change) and solver.relative_change <= 1e-6
+
     solved_currents = np.asarray(eq.tokamak.getCurrentsVec())[:12]
     reference_currents = np.load(INVERSE_CURRENT_BASELINE)
     reference_psi = np.load(INVERSE_PSI_BASELINE)
@@ -158,10 +160,10 @@ def test_inverse_static_diverted_solve_regression(diverted_inverse_case):
     assert len(opt) == 1, "Expected a single magnetic axis in the diverted solution"
     assert len(xpt) >= 2, "Expected at least two X-points in the diverted solution"
     assert np.allclose(
-        opt[0][:2], [0.951053009, 0.0], atol=5e-4
+        opt[0][:2], [0.950059818, 0.0], atol=5e-4
     ), "Magnetic axis location drifted from the diverted regression solution"
 
-    expected_xpts = np.array([[0.59848009, -1.09716935], [0.59848008, 1.09716927]])
+    expected_xpts = np.array([[0.60007154, -1.10057465], [0.60007132, 1.10057297]])
     for expected_xpt in expected_xpts:
         distances = np.linalg.norm(xpt[:, :2] - expected_xpt, axis=1)
         assert (

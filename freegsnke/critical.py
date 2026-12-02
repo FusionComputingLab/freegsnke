@@ -840,15 +840,15 @@ def inside_mask_(
     for ix, jx in xpt_inds:
         ilo, ihi = min(max(ix - 1, 0), nx - 1), max(0, min(ix + 1, nx - 1))
         jlo, jhi = min(max(jx - 1, 0), ny - 1), max(0, min(jx + 1, ny - 1))
-        mask[ilo : ihi + 1, jlo : jhi + 1] = (
-            1
-            * (mask[ilo : ihi + 1, jlo : jhi + 1] == 1)
-            * (psin[ilo : ihi + 1, jlo : jhi + 1] < 1.0)
-        )
+        # These cells still carry the temporary barrier marker (2), not 1.
+        # Restore their flux-based membership, as in core_mask above.
+        mask[ilo : ihi + 1, jlo : jhi + 1] = psin[ilo : ihi + 1, jlo : jhi + 1] < 1.0
     #
 
     # remove effect of mask_outside_limiter
     mask = mask == 1
+    if mask_outside_limiter is not None:
+        mask &= mask_outside_limiter < 0.5
 
     return mask
 

@@ -56,18 +56,6 @@ spaces. Examples of representing our community include using an official
 e-mail address, posting via an official social media account, or acting as an
 representative at an online or offline event.
 
-## Enforcement
-
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the project maintainers responsible for enforcement via GitHub
-(by contacting the repository maintainers directly through the
-[FusionComputingLab/freegsnke](https://github.com/FusionComputingLab/freegsnke)
-organisation or repository contacts). All complaints will be reviewed and
-investigated promptly and fairly.
-
-All project maintainers are obligated to respect the privacy and security of the
-reporter of any incident.
-
 ## Enforcement Guidelines
 
 Project maintainers will follow these Community Impact Guidelines in determining

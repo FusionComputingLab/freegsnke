@@ -2213,7 +2213,7 @@ class nl_solver:
                 0.0,
                 float(self.current_at_last_linearization[j]),
             )
-        dIydIj, ndIy = self.prepare_build_dIydI_j(
+        _, ndIy = self.prepare_build_dIydI_j(
             j,
             target_relative_tolerance_linearization,
             this_target_dIy,
@@ -2225,7 +2225,7 @@ class nl_solver:
             while not self._core_mask_matches():
                 self.starting_dI[j] /= 1.5
                 this_target_dIy /= 1.5
-                dIydIj, ndIy = self.prepare_build_dIydI_j(
+                _, ndIy = self.prepare_build_dIydI_j(
                     j,
                     target_relative_tolerance_linearization,
                     this_target_dIy,
@@ -2240,7 +2240,7 @@ class nl_solver:
             # Discard a stale amplitude that is no longer predictive and use
             # the original geometry-based path.
             self.starting_dI[j] = self.initial_starting_dI[j]
-            dIydIj, ndIy = self.prepare_build_dIydI_j(
+            _, ndIy = self.prepare_build_dIydI_j(
                 j,
                 target_relative_tolerance_linearization,
                 this_target_dIy,
@@ -2249,7 +2249,6 @@ class nl_solver:
             )
             reused_starting_dI = False
 
-        rel_ndIy = ndIy
         valid_scaled_dI = (
             np.isfinite(self.final_dI_record[j]) and self.final_dI_record[j] != 0
         )
@@ -2262,14 +2261,14 @@ class nl_solver:
                 else self._MAX_STARTING_DI_RATIO
             ),
         ):
-            dIydIj, rel_ndIy = self.build_dIydI_j(
+            self.build_dIydI_j(
                 j,
                 target_relative_tolerance_linearization,
             )
             if force_core_mask_linearization:
                 while not self._core_mask_matches():
                     self.final_dI_record[j] /= 1.2
-                    dIydIj, rel_ndIy = self.build_dIydI_j(
+                    self.build_dIydI_j(
                         j,
                         target_relative_tolerance_linearization,
                     )

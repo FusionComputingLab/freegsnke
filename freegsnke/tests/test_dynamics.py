@@ -144,6 +144,40 @@ def test_linearised_growth_rate(create_machine, create_solver, tolerance):
     ), f"Growth rate deviates {abs((stepping.linearised_sol.instability_timescale[0]-true_GR)/true_GR):.2%} from baseline"
 
 
+def test_relinearisation_reconverges_reference_at_user_tolerance(
+    create_machine, create_solver
+):
+    """Refine a loose reference without changing its physical inputs or time."""
+    _, eq, profiles = create_machine
+    stepping = create_solver
+    tolerance = 1e-7
+    stepping.initialize_from_ICs(
+        eq, profiles, target_relative_tolerance_linearization=tolerance
+    )
+    currents = stepping.currents_vec.copy()
+    stepping.eq1.set_plasma_psi(stepping.eq1.plasma_psi * (1 + 1e-5))
+    stepping.profiles1.Jtor(stepping.eqR, stepping.eqZ, stepping.eq1.psi())
+    stepping.NK.port_critical(stepping.eq1, stepping.profiles1)
+    vacuum = stepping.eq1.tokamak.getPsitokamak(stepping.eq1._vgreen).ravel()
+
+    def reference_residual():
+        flux = stepping.eq1.plasma_psi.ravel()
+        residual = stepping.NK.F_function(flux, vacuum, stepping.profiles1)
+        return stepping.NK.relative_del_residual(residual, flux)[0]
+
+    assert reference_residual() > tolerance
+    stepping.rtol_NK = 1e-4
+    clock = stepping.time, stepping.step_no
+
+    stepping.relinearise()
+
+    assert reference_residual() <= tolerance
+    np.testing.assert_allclose(stepping.currents_vec, currents, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(stepping.blended_hatIy, stepping.hatIy)
+    assert stepping.rtol_NK == 1e-4
+    assert (stepping.time, stepping.step_no) == clock
+
+
 @pytest.mark.parametrize(
     "create_solver",
     [

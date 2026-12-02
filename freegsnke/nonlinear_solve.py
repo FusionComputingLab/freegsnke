@@ -2487,7 +2487,9 @@ class nl_solver:
         self.assign_currents_solve_GS(np.copy(self.currents_vec), rtol_NK)
 
         if check_convergence:
-            self._accept_linearization_GS(rtol_NK, f"profile column {j}")
+            self._accept_linearization_GS(
+                rtol_NK, f"profile column {j} ({self._profile_parameter_name(j)})"
+            )
 
         dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
         dv = (

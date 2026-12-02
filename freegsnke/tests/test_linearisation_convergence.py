@@ -456,3 +456,29 @@ def test_unrescaled_profile_retry_only_resolves_unconverged_columns():
     np.testing.assert_array_equal(solver2.dIydtheta_ICs[:, 1], 3.0)
     np.testing.assert_array_equal(solver2.dvdtheta[:, 0], 10.0)
     np.testing.assert_array_equal(solver2.dvdtheta[:, 1], 30.0)
+
+
+@pytest.mark.parametrize(
+    ("profiles_param", "column", "expected_name"),
+    [("betap", 0, "alpha_m"), (None, 1, "beta_0")],
+)
+def test_profile_column_rejection_includes_parameter_name(
+    profiles_param, column, expected_name
+):
+    solver = column_solver()
+    solver._reset_linearization_solve_state = lambda: None
+    solver.check_and_change_profiles = lambda _: None
+    solver.assign_currents_solve_GS = lambda *args: None
+    solver.profiles_param = profiles_param
+    if profiles_param is not None:
+        solver._column_profiles = SimpleNamespace(alpha_m=1.0, alpha_n=1.0, betap=0.5)
+    else:
+        solver.n_profiles_parameters_alpha = 1
+        solver.n_profiles_parameters_beta = 1
+        solver._column_profiles = SimpleNamespace(
+            alpha=np.array([1.0]), beta=np.array([2.0])
+        )
+
+    expected = rf"profile column {column} \({expected_name}\).*linearization rejected"
+    with pytest.raises(RuntimeError, match=expected):
+        solver._build_dIydtheta_column(column, 0.1, 1e-4)

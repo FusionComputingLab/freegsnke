@@ -218,3 +218,77 @@ def test_profile_probe_is_only_reused_if_converged(probe_residual, rescale):
     if repeat:
         np.testing.assert_array_equal(calls[1].args[2], [10.0] if rescale else [0.1])
         assert calls[1].kwargs == {}
+
+
+@pytest.mark.parametrize("scaled_dI", [0.0, np.inf, np.nan])
+def test_degenerate_current_scaled_step_does_not_bypass_convergence(scaled_dI):
+    solver = column_solver()
+    solver.final_dI_record[0] = scaled_dI
+    solver.build_dIydI_j = Mock()
+
+    with pytest.raises(RuntimeError, match="current column 0.*linearization rejected"):
+        solver._build_dIydI_column(0, 1e-4, False, False)
+
+    solver.build_dIydI_j.assert_not_called()
+    assert solver.final_dI_record[0] == solver.starting_dI[0]
+
+
+@pytest.mark.parametrize("bad_ndIy", [0.0, np.inf, np.nan])
+@pytest.mark.parametrize("other_rescales", [False, True])
+def test_degenerate_profile_probe_ndIy_falls_back_to_starting_dtheta(
+    bad_ndIy, other_rescales
+):
+    solver = column_solver()
+    solver.build_current_vec = lambda *args: None
+    solver.n_metal_modes = 0
+    solver.n_profiles_parameters = 2
+    solver.profiles_param = None
+    solver.n_profiles_parameters_alpha = 2
+    solver.n_profiles_parameters_beta = 0
+    solver.plasma_domain_size = 2
+    solver.dIydtheta_ICs = None
+    solver.starting_dtheta = np.array([0.1, 0.2])
+    solver.final_dtheta_record = np.zeros(2)
+    solver.approved_target_dtheta = np.array([0.01, 0.01])
+    solver._build_dIydtheta_columns = Mock(
+        side_effect=[
+            [
+                (
+                    0,
+                    np.ones(2),
+                    0.0001 if other_rescales else 0.01,
+                    np.zeros(2),
+                    1.0,
+                    1e-8,
+                ),
+                (1, np.full(2, np.nan), bad_ndIy, np.zeros(2), 1.0, np.nan),
+            ],
+            [
+                (0, np.full(2, 2.0), 0.01, np.zeros(2), 1.0, 1e-8),
+                (1, np.full(2, 3.0), 0.01, np.zeros(2), 1.0, 1e-8),
+            ],
+        ]
+    )
+    profiles = SimpleNamespace(
+        jtor=np.ones(2),
+        alpha=np.array([1.0, 2.0]),
+        beta=np.array([]),
+        copy=lambda: object(),
+    )
+
+    solver.build_linearization(
+        solver.eq2,
+        profiles,
+        np.ones((2, 1)),
+        None,
+        1e-4,
+        False,
+        False,
+        lambda _: np.zeros(2),
+    )
+
+    calls = solver._build_dIydtheta_columns.call_args_list
+    assert len(calls) == 2
+    expected_steps = [10.0, 0.2] if other_rescales else [0.1, 0.2]
+    np.testing.assert_allclose(calls[1].args[2], expected_steps)
+    np.testing.assert_array_equal(solver.dIydtheta_ICs[:, 1], 3.0)

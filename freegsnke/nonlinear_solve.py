@@ -2250,7 +2250,10 @@ class nl_solver:
             reused_starting_dI = False
 
         rel_ndIy = ndIy
-        if self.starting_dI_requires_rescaling(
+        valid_scaled_dI = (
+            np.isfinite(self.final_dI_record[j]) and self.final_dI_record[j] != 0
+        )
+        if valid_scaled_dI and self.starting_dI_requires_rescaling(
             self.starting_dI[j],
             self.final_dI_record[j],
             max_ratio=(
@@ -2793,9 +2796,17 @@ class nl_solver:
                 for j, column, ndIy, descriptor_column, _, _ in column_results:
                     self.dIydtheta[:, j] = column
                     self.dvdtheta[:, j] = descriptor_column
-                    self.final_dtheta_record[j] = (
-                        self.starting_dtheta[j] * self.approved_target_dtheta[j] / ndIy
-                    )
+                    if np.isfinite(ndIy) and ndIy > 0:
+                        scaled_dtheta = (
+                            self.starting_dtheta[j]
+                            * self.approved_target_dtheta[j]
+                            / ndIy
+                        )
+                    else:
+                        scaled_dtheta = self.starting_dtheta[j]
+                    if not np.isfinite(scaled_dtheta) or scaled_dtheta == 0:
+                        scaled_dtheta = self.starting_dtheta[j]
+                    self.final_dtheta_record[j] = scaled_dtheta
                     log_level = logging.INFO if verbose else logging.DEBUG
                     if logger.isEnabledFor(log_level):
                         logger.log(

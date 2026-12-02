@@ -6,8 +6,8 @@ Security updates are applied to the latest released version of FreeGSNKE on `mai
 
 | Version | Supported |
 | ------- | --------- |
-| 3.x (latest) | Yes |
-| < 3.0 | No |
+| latest major version | Yes |
+| < latest major version | No |
 
 ## Reporting a Vulnerability
 

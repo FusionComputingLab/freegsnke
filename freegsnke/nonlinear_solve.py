@@ -2757,10 +2757,10 @@ class nl_solver:
                     self.n_profiles_parameters,
                 )
 
-                self.dIydtheta = np.zeros(
+                built_dIydtheta = np.zeros(
                     (self.plasma_domain_size, self.n_profiles_parameters)
                 )
-                self.dvdtheta = np.zeros(
+                built_dvdtheta = np.zeros(
                     (
                         self.initial_plasma_descriptors.shape[0],
                         self.n_profiles_parameters,
@@ -2793,9 +2793,7 @@ class nl_solver:
                     plasma_descriptor_function,
                     check_convergence=False,
                 )
-                for j, column, ndIy, descriptor_column, _, _ in column_results:
-                    self.dIydtheta[:, j] = column
-                    self.dvdtheta[:, j] = descriptor_column
+                for j, _, ndIy, _, _, _ in column_results:
                     if np.isfinite(ndIy) and ndIy > 0:
                         scaled_dtheta = (
                             self.starting_dtheta[j]
@@ -2852,8 +2850,8 @@ class nl_solver:
                         initial_rel_residual,
                         relative_change,
                     ) in column_results:
-                        self.dIydtheta[:, j] = column
-                        self.dvdtheta[:, j] = descriptor_column
+                        built_dIydtheta[:, j] = column
+                        built_dvdtheta[:, j] = descriptor_column
                         log_level = logging.INFO if verbose else logging.DEBUG
                         if logger.isEnabledFor(log_level):
                             logger.log(
@@ -2872,8 +2870,13 @@ class nl_solver:
                             )
 
                 else:
+                    for j, column, _, descriptor_column, _, _ in column_results:
+                        built_dIydtheta[:, j] = column
+                        built_dvdtheta[:, j] = descriptor_column
                     self.final_dtheta_record = 1.0 * self.starting_dtheta
 
+                self.dIydtheta = built_dIydtheta
+                self.dvdtheta = built_dvdtheta
                 self.dIydtheta_ICs = np.copy(self.dIydtheta)
 
                 if plasma_descriptor_function is not None:
@@ -3375,41 +3378,50 @@ class nl_solver:
         original_eq2 = self.eq2.create_auxiliary_equilibrium()
         original_profiles1 = self.profiles1.copy()
         original_profiles2 = self.profiles2.copy()
+        original_dIydI_ICs = self.dIydI_ICs
+        original_dRZdI_ICs = self.dRZdI_ICs
+        original_dIydtheta_ICs = self.dIydtheta_ICs
 
         # reset previous linearisations
         self.dIydI_ICs = None
         self.dRZdI_ICs = None
         self.dIydtheta_ICs = None
 
-        # recompute the linearisations
-        self.build_linearization(
-            self.eq1.create_auxiliary_equilibrium(),
-            self.profiles1.copy(),
-            dIydI=None,
-            dIydtheta=None,
-            target_relative_tolerance_linearization=self._target_relative_tolerance_linearization,
-            force_core_mask_linearization=self._force_core_mask_linearization,
-            verbose=verbose,
-            plasma_descriptor_function=self.plasma_descriptor_function,
-        )
+        try:
+            # recompute the linearisations
+            self.build_linearization(
+                self.eq1.create_auxiliary_equilibrium(),
+                self.profiles1.copy(),
+                dIydI=None,
+                dIydtheta=None,
+                target_relative_tolerance_linearization=self._target_relative_tolerance_linearization,
+                force_core_mask_linearization=self._force_core_mask_linearization,
+                verbose=verbose,
+                plasma_descriptor_function=self.plasma_descriptor_function,
+            )
 
-        # rebuild operators based on new linearisations
-        self.handleMyy.force_build_Myy(self.hatIy)
-        self.Myy_hatIy0 = self.handleMyy.dot(self.hatIy)
+            # rebuild operators based on new linearisations
+            self.handleMyy.force_build_Myy(self.hatIy)
+            self.Myy_hatIy0 = self.handleMyy.dot(self.hatIy)
 
-        # update internal linearisation point object
-        self.linearised_sol.set_linearization_point(
-            dIydI=self.dIydI_ICs,
-            dIydtheta=self.dIydtheta_ICs,
-            hatIy0=self.blended_hatIy,
-            Myy_hatIy0=self.Myy_hatIy0,
-        )
-
-        # reset internal objects in case modified by above
-        self.eq1 = original_eq1
-        self.eq2 = original_eq2
-        self.profiles1 = original_profiles1
-        self.profiles2 = original_profiles2
+            # update internal linearisation point object
+            self.linearised_sol.set_linearization_point(
+                dIydI=self.dIydI_ICs,
+                dIydtheta=self.dIydtheta_ICs,
+                hatIy0=self.blended_hatIy,
+                Myy_hatIy0=self.Myy_hatIy0,
+            )
+        except Exception:
+            self.dIydI_ICs = original_dIydI_ICs
+            self.dRZdI_ICs = original_dRZdI_ICs
+            self.dIydtheta_ICs = original_dIydtheta_ICs
+            raise
+        finally:
+            # reset internal objects in case modified by above
+            self.eq1 = original_eq1
+            self.eq2 = original_eq2
+            self.profiles1 = original_profiles1
+            self.profiles2 = original_profiles2
 
         # store norm of jtor at relinearisation point (used for next relinearisation triggering)
         self.jtor0 = self.profiles1.jtor

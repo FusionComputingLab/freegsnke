@@ -292,3 +292,87 @@ def test_degenerate_profile_probe_ndIy_falls_back_to_starting_dtheta(
     expected_steps = [10.0, 0.2] if other_rescales else [0.1, 0.2]
     np.testing.assert_allclose(calls[1].args[2], expected_steps)
     np.testing.assert_array_equal(solver.dIydtheta_ICs[:, 1], 3.0)
+
+
+def test_rejected_profile_linearization_does_not_install_unconverged_probes():
+    solver = column_solver()
+    solver.build_current_vec = lambda *args: None
+    solver.n_metal_modes = 0
+    solver.n_profiles_parameters = 1
+    solver.profiles_param = None
+    solver.n_profiles_parameters_alpha = 1
+    solver.n_profiles_parameters_beta = 0
+    solver.plasma_domain_size = 2
+    previous_dIydtheta = np.full((2, 1), -5.0)
+    previous_dvdtheta = np.full((2, 1), -6.0)
+    solver.dIydtheta = previous_dIydtheta.copy()
+    solver.dvdtheta = previous_dvdtheta.copy()
+    solver.dIydtheta_ICs = None
+    solver.starting_dtheta = np.array([0.1])
+    solver.final_dtheta_record = np.zeros(1)
+    solver.approved_target_dtheta = np.array([0.01])
+    solver._build_dIydtheta_columns = Mock(
+        side_effect=[
+            [(0, np.full(2, 99.0), 0.01, np.full(2, 88.0), 1.0, 1.0)],
+            RuntimeError("profile column 0 rejected"),
+        ]
+    )
+    profiles = SimpleNamespace(
+        jtor=np.ones(2), alpha=np.array([1.0]), beta=np.array([]), copy=lambda: object()
+    )
+
+    with pytest.raises(RuntimeError, match="profile column 0 rejected"):
+        solver.build_linearization(
+            solver.eq2,
+            profiles,
+            np.ones((2, 1)),
+            None,
+            1e-4,
+            False,
+            False,
+            lambda _: np.zeros(2),
+        )
+
+    np.testing.assert_array_equal(solver.dIydtheta, previous_dIydtheta)
+    np.testing.assert_array_equal(solver.dvdtheta, previous_dvdtheta)
+    assert solver.dIydtheta_ICs is None
+
+
+def test_failed_relinearise_restores_cached_linearization_and_state():
+    solver = column_solver()
+    saved_eq1, saved_eq2 = object(), object()
+    saved_profiles1, saved_profiles2 = object(), object()
+    solver.eq1 = SimpleNamespace(create_auxiliary_equilibrium=lambda: saved_eq1)
+    solver.eq2 = SimpleNamespace(create_auxiliary_equilibrium=lambda: saved_eq2)
+    solver.profiles1 = SimpleNamespace(copy=lambda: saved_profiles1)
+    solver.profiles2 = SimpleNamespace(copy=lambda: saved_profiles2)
+    cached_dIydI = np.array([[1.0]])
+    cached_dRZdI = np.array([[2.0]])
+    cached_dIydtheta = np.array([[3.0]])
+    solver.dIydI_ICs = cached_dIydI
+    solver.dRZdI_ICs = cached_dRZdI
+    solver.dIydtheta_ICs = cached_dIydtheta
+    solver._target_relative_tolerance_linearization = 1e-4
+    solver._force_core_mask_linearization = False
+    solver.plasma_descriptor_function = lambda _: np.zeros(2)
+
+    def failing_build(*args, **kwargs):
+        solver.eq1 = object()
+        solver.eq2 = object()
+        solver.profiles1 = object()
+        solver.profiles2 = object()
+        solver.dIydI_ICs = np.array([[99.0]])
+        raise RuntimeError("linearization rejected")
+
+    solver.build_linearization = failing_build
+
+    with pytest.raises(RuntimeError, match="linearization rejected"):
+        solver.relinearise()
+
+    assert solver.eq1 is saved_eq1
+    assert solver.eq2 is saved_eq2
+    assert solver.profiles1 is saved_profiles1
+    assert solver.profiles2 is saved_profiles2
+    assert solver.dIydI_ICs is cached_dIydI
+    assert solver.dRZdI_ICs is cached_dRZdI
+    assert solver.dIydtheta_ICs is cached_dIydtheta

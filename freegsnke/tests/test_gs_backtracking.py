@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from freegsnke.GSstaticsolver import NKGSsolver
+from freegsnke.jtor_update import Jtor_universal
 
 
 def fixture(evaluate):
@@ -229,3 +230,36 @@ def test_forward_reports_returned_field_without_changing_selection(capsys, rollb
     assert (
         "Tolerance 5.00e-02" if rollback else "Tolerance 1.10e-01"
     ) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bump_height", [0.02, 0.08])
+def test_diverted_critical_raises_value_error_without_enclosing_contour(bump_height):
+    """Missing enclosing contours in diverted_critical raise ValueError, not IndexError."""
+    nx, ny = 33, 33
+    r_1d = np.linspace(0.5, 1.5, nx)
+    z_1d = np.linspace(-1.0, 1.0, ny)
+    R, Z = np.meshgrid(r_1d, z_1d, indexing="ij")
+
+    profile = Jtor_universal()
+    profile.Ip = 1e5
+    profile.nx, profile.ny = nx, ny
+    profile.dR = r_1d[1] - r_1d[0]
+    profile.dZ = z_1d[1] - z_1d[0]
+    profile.dR_dZ = np.array([profile.dR, profile.dZ])
+    profile.R0Z0 = np.array([r_1d[0], z_1d[0]])
+    profile.eqRidx, profile.eqZidx = np.meshgrid(
+        np.arange(nx), np.arange(ny), indexing="ij"
+    )
+    profile.mask_inside_limiter = (R > 0.7) & (R < 1.3) & (Z > -0.5) & (Z < 0.5)
+    mask_out = (~profile.mask_inside_limiter).astype(float) * 2.0
+
+    # Strong external coil peak outside limiter plus shallow interior bump:
+    # bump_height=0.02 drops below min(psi_map) (empty contour list);
+    # bump_height=0.08 yields contours around the external peak only (non-enclosing).
+    psi = np.exp(-((R - 0.55) ** 2 + (Z - 0.8) ** 2) / 0.02) + bump_height * np.exp(
+        -((R - 1.0) ** 2 + Z**2) / 0.02
+    )
+    with pytest.raises(ValueError, match="No closed flux contour"):
+        profile.diverted_critical(
+            R, Z, psi, mask_outside_limiter=mask_out, starting_dx=0.05
+        )

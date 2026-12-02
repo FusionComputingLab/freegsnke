@@ -1,6 +1,7 @@
 build
 twine
 pytest
+pytest-cov
 pre-commit
 black==24.3.0
 isort==5.13.2

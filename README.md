@@ -194,7 +194,7 @@ nbstripout examples/"your_notebook.ipynb"
 
 ## Contributing
 
-We welcome contributions including **issues**, **questions**, **bug fixes**, and **new features** for FreeGSNKE. To do any of these, the first step is to consider opening an issue on the project's homepage.
+We welcome contributions including **issues**, **questions**, **bug fixes**, and **new features** for FreeGSNKE. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor guide, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards, and [SECURITY.md](SECURITY.md) for reporting security issues. To get started, consider opening an issue on the project's homepage.
 
 ### Issues
 **When opening an issue, please do the following**:

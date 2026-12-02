@@ -1896,7 +1896,8 @@ class NKGSsolver:
         ------
         RuntimeError
             If the GS residual cannot be computed for the initial plasma_psi and
-            coil currents.
+            coil currents, or if geometry backtracking fails to find a valid
+            step within 32 trials (after restoring the accepted equilibrium).
 
         Notes
         -----

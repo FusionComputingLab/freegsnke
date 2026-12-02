@@ -285,6 +285,7 @@ def test_suppress_flag_demotes_forward_solve_summary_to_debug(capsys):
         suppress=False,
     )
     out_default = capsys.readouterr().out
+    assert eq.converged is True
     assert (
         "INFO [freegsnke.GSstaticsolver]: Forward static solve SUCCESS." in out_default
     )
@@ -330,6 +331,7 @@ def test_suppress_flag_demotes_forward_solve_summary_to_debug(capsys):
         suppress=False,
     )
     out_warn = capsys.readouterr().out
+    assert eq_nc.converged is False
     assert (
         "WARNING [freegsnke.GSstaticsolver]: Forward static solve DID NOT CONVERGE."
         in out_warn
@@ -359,6 +361,34 @@ def test_suppress_flag_demotes_forward_solve_summary_to_debug(capsys):
         "DEBUG [freegsnke.GSstaticsolver]: Forward static solve DID NOT CONVERGE."
         in out_nc_debug
     )
+
+
+def test_forward_summary_uses_restored_residual(capsys):
+    """A worse last step must report the residual of the restored initial flux."""
+    solver, eq, profiles = _make_stub_static_solver(rel_residual=1.0)
+    solver.F_function = lambda psi, *args: 1.5 - psi
+    solver.relative_del_residual = lambda res, psi: (np.max(res), 1.0)
+    profiles.Jtor = lambda *args: None
+    solver.R = solver.Z = eq.plasma_psi
+    eq.set_plasma_psi = lambda psi: setattr(eq, "plasma_psi", psi)
+
+    solver.forward_solve(
+        eq, profiles, target_relative_tolerance=0.1, max_solving_iterations=1
+    )
+
+    np.testing.assert_array_equal(eq.plasma_psi, np.ones((2, 2)))
+    assert solver.relative_change == 0.5
+    assert eq.converged is False
+    assert "GS residual 5.00e-01 (target 1.00e-01)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("residual", [np.nan, np.inf])
+def test_forward_nonfinite_residual_clears_convergence(residual):
+    """A non-finite residual cannot certify even a previously converged equilibrium."""
+    solver, eq, profiles = _make_stub_static_solver(rel_residual=residual)
+    eq.converged = True
+    solver.forward_solve(eq, profiles, target_relative_tolerance=1e-6)
+    assert eq.converged is False
 
 
 _DISALLOWED_ROOT_LOGGING_FUNCS = frozenset(

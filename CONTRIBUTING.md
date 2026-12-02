@@ -6,13 +6,9 @@ Please note that this project is released with a [Contributor Code of Conduct](C
 
 ## Development setup
 
-1. Fork and clone the repository:
-   ```shell
-   git clone https://github.com/FusionComputingLab/freegsnke.git
-   cd freegsnke
-   ```
+1. Fork and clone the repository.
 
-2. Create and activate a Python 3.10–3.14 virtual environment (e.g. using Conda/Miniforge or `venv`).
+2. Create and activate a Python virtual environment with a compatible Python version. We recommend using `uv`, but this is not a requirement.
 
 3. Install FreeGSNKE in editable mode with development dependencies:
    ```shell
@@ -23,7 +19,7 @@ Please note that this project is released with a [Contributor Code of Conduct](C
    pip install -e ".[dev,docs]"
    ```
 
-4. Install the [pre-commit](https://pre-commit.com/) hooks so formatting checks run automatically on commit:
+4. Install the [pre-commit](https://pre-commit.com/) hooks so their checks run automatically on commit:
    ```shell
    pre-commit install
    ```
@@ -53,7 +49,7 @@ CI enforces formatting, docstring coverage, notebook output stripping, and unit 
   ```shell
   python -m pytest -v freegsnke/tests/test_static_solver.py
   ```
-  CI runs the full suite across Python 3.10, 3.12, and 3.14.
+  CI runs the full suite across multiple Python versions.
 
 - **Jupyter notebooks (`nbstripout`):**
   Clear cell outputs from any added or modified notebooks in `examples/` before pushing; CI rejects PRs with unstripped outputs:
@@ -64,14 +60,9 @@ CI enforces formatting, docstring coverage, notebook output stripping, and unit 
 
 ## Building documentation
 
-To build the Sphinx documentation locally (see [docs/README.md](docs/README.md) for details):
+See [docs/README.md](docs/README.md) for details on building and viewing the documentation.
 
-```shell
-cd docs
-bash build_documentation.sh
-```
-
-Open `docs/_build/html/index.html` to view the generated site, or run `bash build_documentation.sh live` to serve it with live reload at `http://localhost:8000`. Do not commit generated files under `docs/_build/` or `docs/api/`.
+Do not commit generated files under `docs/_build/` or `docs/api/`.
 
 ## Opening issues
 
@@ -97,6 +88,5 @@ When opening an issue, include:
 
 PyPI publishing is automated via [`.github/workflows/publish_to_pypi.yml`](.github/workflows/publish_to_pypi.yml):
 
-1. Update the package version in [pyproject.toml](pyproject.toml) on `main` via a reviewed PR.
-2. Create and push a matching annotated or lightweight tag `v<major>.<minor>.<patch>` (for example, `v3.1.2`).
-3. Verify the `Publish to PyPI` workflow succeeds and create a corresponding GitHub Release with release notes.
+1. Update the package version in [pyproject.toml](pyproject.toml) on `main` via a PR.
+2. Create a Release on GitHub, creating a new tag `vx.y.z` in the process.

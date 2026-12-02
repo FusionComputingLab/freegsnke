@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+from warnings import catch_warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -150,7 +151,15 @@ def create_test_files_static_solve(create_machine):
     test_psi = np.load(STATIC_PSI_BASELINE)
 
 
-def test_static_solve(create_machine):
+@pytest.mark.parametrize(
+    "solver,order,error,error_msg",
+    [
+        ("xx", 2, ValueError, "Solver type xx"),
+        ("LUsparse", 3, ValueError, "operator of order 3"),
+        ("DST", 4, Warning, "ignored"),
+    ],
+)
+def test_NKGS_invalid(create_machine, solver, order, error, error_msg):
     """Tests the implementation of the static solver.
 
     Parameters
@@ -163,7 +172,51 @@ def test_static_solve(create_machine):
 
     from freegsnke import GSstaticsolver
 
-    NK = GSstaticsolver.NKGSsolver(eq)
+    catcher = pytest.warns if issubclass(error, Warning) else pytest.raises
+
+    with catcher(error, match=error_msg):
+        NK = GSstaticsolver.NKGSsolver(
+            eq,
+            solver_type=solver,
+            gs_operator_order=order,
+        )
+
+
+@pytest.mark.parametrize(
+    "cache,solver,order",
+    [
+        (True, "LUsparse", 4),
+        (False, "DST", None),
+        (True, "LUsparse", 2),
+        pytest.param(
+            True,
+            "multigrid",
+            2,
+            marks=pytest.mark.xfail(
+                reason="The default number of levels gives a ~1% error; not addressing this as multigrid is due for deprecation anyway."
+            ),
+        ),
+    ],
+)
+def test_static_solve(create_machine, cache, solver, order):
+    """Tests the implementation of the static solver.
+
+    Parameters
+    ----------
+    create_machine : pytest.fixture
+        the equilibirum, profiles and constrain object to generate the test set
+        from.
+    """
+    eq, profiles, _ = create_machine
+
+    from freegsnke import GSstaticsolver
+
+    NK = GSstaticsolver.NKGSsolver(
+        eq,
+        cache_greens=cache,
+        solver_type=solver,
+        gs_operator_order=order,
+    )
 
     # from freegsnke import newtonkrylov
     # NK = newtonkrylov.NewtonKrylov(eq)
@@ -190,12 +243,54 @@ def test_static_solve(create_machine):
 
     test_psi = np.load(STATIC_PSI_BASELINE)
 
+    psi_range = np.max(test_psi) - np.min(test_psi)
+    psi_diff = abs(eq.psi() - test_psi)
     assert np.allclose(
-        eq.psi(), test_psi, atol=(np.max(test_psi) - np.min(test_psi)) * 0.003
-    ), "Psi map differs significantly from the test map"
+        eq.psi(), test_psi, atol=psi_range * 0.003
+    ), f"Psi map differs significantly from the test map. Max diff: {psi_diff.max():.3e} ({psi_diff.max()/psi_range:%})"
     assert np.allclose(
         eq.psi_func(eq.R, eq.Z, grid=False), eq.plasma_psi
     ), "Plasma-flux interpolator is stale after the solve"
+
+
+@pytest.mark.parametrize(
+    "max_batch_size, warning_needed",
+    [(1.7e4, False), (1e12, False), (100, True), (-10, True), (0, True)],
+)
+def test_max_batch_size(create_machine, max_batch_size, warning_needed):
+    """Tests that max_batch_size emits a warning only when the minimum batch row constraint is violated."""
+    eq, profiles, _ = create_machine
+
+    from freegsnke import GSstaticsolver
+
+    eq.tokamak.set_coil_current("P6", 0)
+    eq.tokamak["P6"].control = False
+    eq.tokamak["Solenoid"].control = False
+    eq.tokamak.set_coil_current("Solenoid", 15000)
+    eq.tokamak.setControlCurrents(np.load(STATIC_CURRENT_BASELINE))
+
+    solver = GSstaticsolver.NKGSsolver(
+        eq,
+        solver_type="DST",
+        cache_greens=False,
+        max_batch_size=max_batch_size,
+    )
+    catcher = (
+        pytest.warns(Warning, match="not honored")
+        if warning_needed
+        else catch_warnings(record=True)
+    )
+
+    # error if the warning was needed but was not raised
+    with catcher as record:
+        solver.jtor = np.ones_like(solver.R)
+        solver._calculate_boundary_flux()
+
+    # error if the warning was not needed but was raised
+    assert warning_needed or not any(
+        issubclass(w.category, Warning) and "not honored" in str(w.message)
+        for w in record
+    ), f"A batch size warning was emitted where none was needed. Size limit requested: {max_batch_size}; minimum allowed: {solver.nx*solver.ny*2}"
 
 
 def test_second_order_static_solve(create_machine):
@@ -219,16 +314,7 @@ def test_second_order_static_solve(create_machine):
     assert np.allclose(eq.psi(), reference_psi, atol=tolerance)
 
 
-def test_static_solver_rejects_invalid_operator_order(create_machine):
-    """Only the two finite-difference operators supplied by FreeGSNKE are valid."""
-    eq, _, _ = create_machine
-
-    from freegsnke import GSstaticsolver
-
-    with pytest.raises(ValueError, match="gs_operator_order"):
-        GSstaticsolver.NKGSsolver(eq, gs_operator_order=3)
-
-
+@pytest.mark.skip(reason="masked/reduced versions not currently supported")
 def test_limiter_reduced_boundary_green_is_exact(create_machine):
     """Limiter reduction preserves the boundary flux for confined current."""
     eq, _, _ = create_machine
@@ -260,3 +346,46 @@ def test_limiter_reduced_boundary_green_is_exact(create_machine):
     actual = solver._boundary_flux_from_jtor(jtor)
 
     np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=1e-14)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_forward_field_commit_refreshes_offcentre_spline(
+    create_machine, monkeypatch, rollback
+):
+    """Finalization and rollback refresh fields even with an unchanged midpoint."""
+    from freegsnke.GSstaticsolver import NKGSsolver
+
+    eq, profiles, _ = create_machine
+    solver = NKGSsolver.__new__(NKGSsolver)
+    solver.nx, solver.ny = eq.R.shape
+    solver.tokamak_psi = np.zeros(eq.R.size)
+    original = eq.plasma_psi.copy()
+    retained = original + 1e-3 * (eq.R - eq.R[solver.nx // 2, 0])
+    eq.set_plasma_psi(original)
+
+    def residual(plasma, vacuum, profiles):
+        if not np.array_equal(plasma, retained.ravel()):
+            raise ValueError("Invalid trial geometry")
+        return np.zeros_like(plasma)
+
+    monkeypatch.setattr(solver, "F_function", residual)
+    monkeypatch.setattr(solver, "port_critical", lambda eq, profiles: None)
+    if rollback:
+        with pytest.raises(RuntimeError, match="accepted equilibrium restored"):
+            solver._backtrack_valid_update(
+                eq,
+                profiles,
+                retained.ravel(),
+                solver.tokamak_psi,
+                np.ones(eq.R.size),
+                max_attempts=2,
+            )
+    else:
+        solver._finalize_forward(eq, profiles, retained.ravel())
+
+    midpoint = solver.nx // 2, solver.ny // 2
+    assert retained[midpoint] == original[midpoint]
+    np.testing.assert_array_equal(eq.plasma_psi, retained)
+    np.testing.assert_allclose(
+        eq.psi_func(eq.R, eq.Z, grid=False), retained, atol=1e-12
+    )

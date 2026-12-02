@@ -12,6 +12,7 @@ def bare_solver():
     """Construct only the state needed by the perturbation helpers."""
     solver = nl_solver.__new__(nl_solver)
     solver.NK = SimpleNamespace(rng=np.random.default_rng(seed=0))
+    solver.force_up_down_symmetric = False
     return solver
 
 
@@ -91,6 +92,10 @@ def test_accepted_first_perturbation_records_current_linearization_point():
     solver.NK.relative_change = 0.0
     solver._column_plasma_descriptor_function = lambda _: np.array([0.0])
     solver.prepare_build_dIydI_j = lambda *args, **kwargs: (np.ones(2), 0.01)
+    solver.Iy = np.zeros(2)
+    solver.nIy = 1.0
+    solver.profiles2 = SimpleNamespace(jtor=np.ones(2) * 10.0)
+    solver.limiter_handler = SimpleNamespace(Iy_from_jtor=lambda jtor: jtor)
 
     result = solver._build_dIydI_column(0, 1e-8, False, False)
 

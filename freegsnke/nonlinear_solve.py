@@ -26,7 +26,7 @@ import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
-from typing import Callable
+from typing import Callable, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -2118,6 +2118,34 @@ class nl_solver:
             self.profiles2.diverted_core_mask,
         )
 
+    def _accept_linearization_GS(self, rtol_NK: float, label: str) -> None:
+        """Continue an unconverged final GS solve once, then reject the column.
+
+        The continuation uses the same perturbed equilibrium, profiles, tolerance
+        and symmetry constraint. Failure raises RuntimeError before a response is
+        accepted, including when the solver returns a non-finite residual.
+        """
+        if (
+            not np.isfinite(self.NK.relative_change)
+            or self.NK.relative_change > rtol_NK
+        ):
+            self.NK.forward_solve(
+                self.eq2,
+                self.profiles2,
+                target_relative_tolerance=rtol_NK,
+                suppress=True,
+                force_up_down_symmetric=self.force_up_down_symmetric,
+            )
+        if (
+            not np.isfinite(self.NK.relative_change)
+            or self.NK.relative_change > rtol_NK
+        ):
+            raise RuntimeError(
+                f"GS solve for {label} did not converge after one continuation: "
+                f"relative residual {self.NK.relative_change:.6g}, requested "
+                f"{rtol_NK:.6g}; linearization rejected"
+            )
+
     def _build_dIydI_column(
         self,
         j: int,
@@ -2185,7 +2213,7 @@ class nl_solver:
                 0.0,
                 float(self.current_at_last_linearization[j]),
             )
-        dIydIj, ndIy = self.prepare_build_dIydI_j(
+        _, ndIy = self.prepare_build_dIydI_j(
             j,
             target_relative_tolerance_linearization,
             this_target_dIy,
@@ -2197,7 +2225,7 @@ class nl_solver:
             while not self._core_mask_matches():
                 self.starting_dI[j] /= 1.5
                 this_target_dIy /= 1.5
-                dIydIj, ndIy = self.prepare_build_dIydI_j(
+                _, ndIy = self.prepare_build_dIydI_j(
                     j,
                     target_relative_tolerance_linearization,
                     this_target_dIy,
@@ -2212,7 +2240,7 @@ class nl_solver:
             # Discard a stale amplitude that is no longer predictive and use
             # the original geometry-based path.
             self.starting_dI[j] = self.initial_starting_dI[j]
-            dIydIj, ndIy = self.prepare_build_dIydI_j(
+            _, ndIy = self.prepare_build_dIydI_j(
                 j,
                 target_relative_tolerance_linearization,
                 this_target_dIy,
@@ -2221,8 +2249,10 @@ class nl_solver:
             )
             reused_starting_dI = False
 
-        rel_ndIy = ndIy
-        if self.starting_dI_requires_rescaling(
+        valid_scaled_dI = (
+            np.isfinite(self.final_dI_record[j]) and self.final_dI_record[j] != 0
+        )
+        if valid_scaled_dI and self.starting_dI_requires_rescaling(
             self.starting_dI[j],
             self.final_dI_record[j],
             max_ratio=(
@@ -2231,20 +2261,33 @@ class nl_solver:
                 else self._MAX_STARTING_DI_RATIO
             ),
         ):
-            dIydIj, rel_ndIy = self.build_dIydI_j(
+            self.build_dIydI_j(
                 j,
                 target_relative_tolerance_linearization,
             )
             if force_core_mask_linearization:
                 while not self._core_mask_matches():
                     self.final_dI_record[j] /= 1.2
-                    dIydIj, rel_ndIy = self.build_dIydI_j(
+                    self.build_dIydI_j(
                         j,
                         target_relative_tolerance_linearization,
                     )
         else:
             self.final_dI_record[j] = self.starting_dI[j]
 
+        self._accept_linearization_GS(
+            target_relative_tolerance_linearization, f"current column {j}"
+        )
+        if force_core_mask_linearization and not self._core_mask_matches():
+            raise RuntimeError(
+                f"GS continuation changed the core mask for current column {j}; "
+                "linearization rejected"
+            )
+        # A continuation can change the final state. Derive every returned
+        # response from that same accepted equilibrium.
+        dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
+        dIydIj = dIy / self.final_dI_record[j]
+        rel_ndIy = np.linalg.norm(dIy) / self.nIy
         starting_dI = float(self.starting_dI[j])
         final_dI = float(self.final_dI_record[j])
         self.starting_dI[j] = final_dI
@@ -2412,7 +2455,7 @@ class nl_solver:
         return f"beta_{j - self.n_profiles_parameters_alpha}"
 
     def _build_dIydtheta_column(
-        self, j: int, delta: float, rtol_NK: float
+        self, j: int, delta: float, rtol_NK: float, check_convergence: bool = True
     ) -> tuple[int, np.ndarray, float, np.ndarray, float, float]:
         """
         Build and return one independent profile-response column.
@@ -2425,6 +2468,9 @@ class nl_solver:
             Perturbation of the profile parameter.
         rtol_NK : float
             Relative tolerance for the static GS solve.
+        check_convergence : bool, optional
+            Require convergence before returning a final column. Set False only
+            for perturbation-calibration probes that may be discarded.
 
         Returns
         -------
@@ -2439,6 +2485,11 @@ class nl_solver:
             self._profile_parameters_for_column(self._column_profiles, j, delta)
         )
         self.assign_currents_solve_GS(np.copy(self.currents_vec), rtol_NK)
+
+        if check_convergence:
+            self._accept_linearization_GS(
+                rtol_NK, f"profile column {j} ({self._profile_parameter_name(j)})"
+            )
 
         dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
         dv = (
@@ -2460,6 +2511,8 @@ class nl_solver:
         rtol_NK: float,
         perturbations: np.ndarray,
         plasma_descriptor_function: Callable[[object], np.ndarray],
+        check_convergence: bool = True,
+        columns: Sequence[int] | None = None,
     ) -> list[tuple]:
         """
         Build profile-response columns serially or in isolated processes.
@@ -2474,6 +2527,11 @@ class nl_solver:
             Perturbation of each independent profile parameter.
         plasma_descriptor_function : Callable[[object], np.ndarray]
             Function returning the 1D array of plasma descriptors of an equilibrium.
+        check_convergence : bool, optional
+            Require converged final columns; False permits calibration probes.
+        columns : Sequence of int or None, optional
+            Subset of independent profile-column indices to build. Defaults to
+            all ``n_profiles_parameters`` columns.
 
         Returns
         -------
@@ -2486,9 +2544,12 @@ class nl_solver:
             If more than one worker is requested but the 'fork' multiprocessing
             start method is unavailable.
         """
+        column_indices = (
+            range(self.n_profiles_parameters) if columns is None else columns
+        )
         arguments = [
-            (int(j), float(perturbations[j]), rtol_NK)
-            for j in range(self.n_profiles_parameters)
+            (int(j), float(perturbations[j]), rtol_NK, check_convergence)
+            for j in column_indices
         ]
         self._column_profiles = profiles.copy()
         self._column_plasma_descriptor_function = plasma_descriptor_function
@@ -2704,10 +2765,10 @@ class nl_solver:
                     self.n_profiles_parameters,
                 )
 
-                self.dIydtheta = np.zeros(
+                built_dIydtheta = np.zeros(
                     (self.plasma_domain_size, self.n_profiles_parameters)
                 )
-                self.dvdtheta = np.zeros(
+                built_dvdtheta = np.zeros(
                     (
                         self.initial_plasma_descriptors.shape[0],
                         self.n_profiles_parameters,
@@ -2738,13 +2799,20 @@ class nl_solver:
                     target_relative_tolerance_linearization,
                     self.starting_dtheta,
                     plasma_descriptor_function,
+                    check_convergence=False,
                 )
-                for j, column, ndIy, descriptor_column, _, _ in column_results:
-                    self.dIydtheta[:, j] = column
-                    self.dvdtheta[:, j] = descriptor_column
-                    self.final_dtheta_record[j] = (
-                        self.starting_dtheta[j] * self.approved_target_dtheta[j] / ndIy
-                    )
+                for j, _, ndIy, _, _, _ in column_results:
+                    if np.isfinite(ndIy) and ndIy > 0:
+                        scaled_dtheta = (
+                            self.starting_dtheta[j]
+                            * self.approved_target_dtheta[j]
+                            / ndIy
+                        )
+                    else:
+                        scaled_dtheta = self.starting_dtheta[j]
+                    if not np.isfinite(scaled_dtheta) or scaled_dtheta == 0:
+                        scaled_dtheta = self.starting_dtheta[j]
+                    self.final_dtheta_record[j] = scaled_dtheta
                     log_level = logging.INFO if verbose else logging.DEBUG
                     if logger.isEnabledFor(log_level):
                         logger.log(
@@ -2764,26 +2832,38 @@ class nl_solver:
                             self.final_dtheta_record[j],
                         )
 
-                if (
+                rescale = (
                     np.abs(np.log10(self.final_dtheta_record / self.starting_dtheta))
                     > 0.5
-                ).any():
-                    column_results = self._build_dIydtheta_columns(
+                ).any()
+                unconverged_columns = [
+                    row[0]
+                    for row in column_results
+                    if not np.isfinite(row[5])
+                    or row[5] > target_relative_tolerance_linearization
+                ]
+                if not rescale:
+                    self.final_dtheta_record = np.copy(self.starting_dtheta)
+                if rescale or unconverged_columns:
+                    checked_results = self._build_dIydtheta_columns(
                         profiles_copy,
                         target_relative_tolerance_linearization,
                         self.final_dtheta_record,
                         plasma_descriptor_function,
+                        columns=None if rescale else unconverged_columns,
                     )
+                    checked_by_column = {row[0]: row for row in checked_results}
+                    column_results = [
+                        checked_by_column.get(row[0], row) for row in column_results
+                    ]
                     for (
                         j,
-                        column,
+                        _,
                         rel_ndIy,
-                        descriptor_column,
+                        _,
                         initial_rel_residual,
                         relative_change,
-                    ) in column_results:
-                        self.dIydtheta[:, j] = column
-                        self.dvdtheta[:, j] = descriptor_column
+                    ) in checked_results:
                         log_level = logging.INFO if verbose else logging.DEBUG
                         if logger.isEnabledFor(log_level):
                             logger.log(
@@ -2801,9 +2881,12 @@ class nl_solver:
                                 relative_change,
                             )
 
-                else:
-                    self.final_dtheta_record = 1.0 * self.starting_dtheta
+                for j, column, _, descriptor_column, _, _ in column_results:
+                    built_dIydtheta[:, j] = column
+                    built_dvdtheta[:, j] = descriptor_column
 
+                self.dIydtheta = built_dIydtheta
+                self.dvdtheta = built_dvdtheta
                 self.dIydtheta_ICs = np.copy(self.dIydtheta)
 
                 if plasma_descriptor_function is not None:
@@ -3305,41 +3388,51 @@ class nl_solver:
         original_eq2 = self.eq2.create_auxiliary_equilibrium()
         original_profiles1 = self.profiles1.copy()
         original_profiles2 = self.profiles2.copy()
+        original_state = self.__dict__.copy()
+
+        # Outputs are replaced during rebuilding; isolate the inputs edited in place.
+        self.starting_dI = self.starting_dI.copy()
+        self.current_at_last_linearization = self.current_at_last_linearization.copy()
+        self.final_dtheta_record = self.final_dtheta_record.copy()
 
         # reset previous linearisations
         self.dIydI_ICs = None
         self.dRZdI_ICs = None
         self.dIydtheta_ICs = None
 
-        # recompute the linearisations
-        self.build_linearization(
-            self.eq1.create_auxiliary_equilibrium(),
-            self.profiles1.copy(),
-            dIydI=None,
-            dIydtheta=None,
-            target_relative_tolerance_linearization=self._target_relative_tolerance_linearization,
-            force_core_mask_linearization=self._force_core_mask_linearization,
-            verbose=verbose,
-            plasma_descriptor_function=self.plasma_descriptor_function,
-        )
+        try:
+            # recompute the linearisations
+            self.build_linearization(
+                self.eq1.create_auxiliary_equilibrium(),
+                self.profiles1.copy(),
+                dIydI=None,
+                dIydtheta=None,
+                target_relative_tolerance_linearization=self._target_relative_tolerance_linearization,
+                force_core_mask_linearization=self._force_core_mask_linearization,
+                verbose=verbose,
+                plasma_descriptor_function=self.plasma_descriptor_function,
+            )
 
-        # rebuild operators based on new linearisations
-        self.handleMyy.force_build_Myy(self.hatIy)
-        self.Myy_hatIy0 = self.handleMyy.dot(self.hatIy)
+            # rebuild operators based on new linearisations
+            self.handleMyy.force_build_Myy(self.hatIy)
+            self.Myy_hatIy0 = self.handleMyy.dot(self.hatIy)
 
-        # update internal linearisation point object
-        self.linearised_sol.set_linearization_point(
-            dIydI=self.dIydI_ICs,
-            dIydtheta=self.dIydtheta_ICs,
-            hatIy0=self.blended_hatIy,
-            Myy_hatIy0=self.Myy_hatIy0,
-        )
-
-        # reset internal objects in case modified by above
-        self.eq1 = original_eq1
-        self.eq2 = original_eq2
-        self.profiles1 = original_profiles1
-        self.profiles2 = original_profiles2
+            # update internal linearisation point object
+            self.linearised_sol.set_linearization_point(
+                dIydI=self.dIydI_ICs,
+                dIydtheta=self.dIydtheta_ICs,
+                hatIy0=self.blended_hatIy,
+                Myy_hatIy0=self.Myy_hatIy0,
+            )
+        except BaseException:
+            self.__dict__ = original_state
+            raise
+        finally:
+            # reset internal objects in case modified by above
+            self.eq1 = original_eq1
+            self.eq2 = original_eq2
+            self.profiles1 = original_profiles1
+            self.profiles2 = original_profiles2
 
         # store norm of jtor at relinearisation point (used for next relinearisation triggering)
         self.jtor0 = self.profiles1.jtor

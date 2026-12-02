@@ -15,6 +15,7 @@ build/
 *.egg
 .eggs/
 wheels/
+uv.lock
 
 # Testing, coverage, and linters
 .pytest_cache/

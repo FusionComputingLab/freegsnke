@@ -46,6 +46,7 @@ from numpy import (
 )
 from numpy.linalg import inv
 from scipy import interpolate
+from scipy.ndimage import label
 
 logger = logging.getLogger(__name__)
 
@@ -871,6 +872,7 @@ def inside_mask(
     aimed at resolving cases of 'flooding' of the core mask through the primary Xpoint.
     It excludes regions based on perpendicular to segment
     from O-point to primary X-point.
+    Finally, keep only the four-connected region nearest the magnetic axis.
 
     Parameters
     ----------
@@ -910,7 +912,16 @@ def inside_mask(
                 < 0.1
             ):
                 mask = mask * geom_inside_mask(R, Z, opoint, xpoint[1:])
-    return mask
+    # Restoration and geometric cuts can leave detached private-flux fragments.
+    # Use the original grid and the flood fill's four-neighbour connectivity.
+    components, count = label(mask)
+    if count == 0:
+        return mask
+    # The fitted axis is subgrid; its nearest vertex may be excluded by the
+    # limiter. Seed from the nearest eligible core vertex instead.
+    distance2 = (R - opoint[0, 0]) ** 2 + (Z - opoint[0, 1]) ** 2
+    seed = np.unravel_index(np.argmin(np.where(mask, distance2, np.inf)), mask.shape)
+    return mask & (components == components[seed])
 
 
 def geom_inside_mask(

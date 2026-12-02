@@ -33,7 +33,15 @@ jobs:
           python -m venv /tmp/build-venv
           /tmp/build-venv/bin/pip install --upgrade pip
           /tmp/build-venv/bin/pip install dist/*.whl
-          /tmp/build-venv/bin/python -c "import freegsnke; print(freegsnke.__file__)"
+          /tmp/build-venv/bin/python -I - <<'EOF'
+          from pathlib import Path
+          import freegsnke
+          import freegsnke.control_loop
+
+          pkg = Path(freegsnke.__file__).resolve()
+          assert pkg.is_relative_to(Path("/tmp/build-venv").resolve()), pkg
+          print(pkg, freegsnke.__version__)
+          EOF
 
       - name: Upload build artefacts
         uses: actions/upload-artifact@v4

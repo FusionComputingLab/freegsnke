@@ -825,6 +825,10 @@ class NKGSsolver:
         scale = 1.0
         accepted = False
         last_error = None
+        has_solved = hasattr(eq, "solved")
+        was_solved = eq.solved if has_solved else None
+        has_core_mask = hasattr(profiles, "diverted_core_mask")
+        accepted_core_mask = profiles.diverted_core_mask if has_core_mask else None
         try:
             for _ in range(max_attempts):
                 point = base + scale * update
@@ -846,6 +850,8 @@ class NKGSsolver:
                     return point, value, scale
                 except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
                     last_error = exc
+                    if has_core_mask:
+                        profiles.diverted_core_mask = accepted_core_mask
                     scale *= 0.75
             raise RuntimeError(
                 f"GS update failed after at most {max_attempts} trials: "
@@ -853,9 +859,20 @@ class NKGSsolver:
             ) from last_error
         finally:
             if not accepted:
-                self.F_function(plasma_psi, tokamak_psi, profiles)
+                if has_core_mask:
+                    profiles.diverted_core_mask = accepted_core_mask
                 eq.set_plasma_psi(plasma_psi.reshape(self.nx, self.ny))
-                self.port_critical(eq, profiles)
+                try:
+                    self.F_function(plasma_psi, tokamak_psi, profiles)
+                    self.port_critical(eq, profiles)
+                except Exception:
+                    logger.warning(
+                        "Failed to restore derived GS state after aborted update.",
+                        exc_info=True,
+                    )
+                finally:
+                    if has_solved:
+                        eq.solved = was_solved
 
     def _finalize_forward(self, eq, profiles, plasma_psi):
         """Synchronise the retained field, full residual and derived state."""

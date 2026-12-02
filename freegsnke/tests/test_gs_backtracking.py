@@ -263,3 +263,75 @@ def test_diverted_critical_raises_value_error_without_enclosing_contour(bump_hei
         profile.diverted_critical(
             R, Z, psi, mask_outside_limiter=mask_out, starting_dx=0.05
         )
+
+
+@pytest.mark.parametrize("initial_solved", [False, True])
+def test_failed_backtracking_preserves_eq_solved_flag(initial_solved):
+    """Rollback via port_critical must not mark an unsolved equilibrium solved."""
+    base = np.array([1.0, 2.0])
+
+    def evaluate(plasma, vacuum, profiles):
+        profiles.field = plasma.copy()
+        if not np.array_equal(plasma, base):
+            raise ValueError("No O-point")
+        return np.zeros(2)
+
+    solver, eq, profiles = fixture(evaluate)
+    eq.solved = initial_solved
+
+    def port_critical(eq_obj, prof_obj):
+        eq_obj.solved = True
+        eq_obj.profile_field = prof_obj.field.copy()
+
+    solver.port_critical = port_critical
+    with pytest.raises(RuntimeError, match="accepted equilibrium restored"):
+        solver._backtrack_valid_update(
+            eq, profiles, base, base, np.ones(2), max_attempts=2
+        )
+    assert eq.solved is initial_solved
+    np.testing.assert_array_equal(eq.profile_field, base)
+
+
+def test_restoration_failure_does_not_mask_original_error():
+    """A secondary failure in finally must preserve the original error and flux."""
+    base = np.array([1.0, 2.0])
+    calls = 0
+
+    def evaluate(plasma, vacuum, profiles):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyError("original bug")
+        raise RuntimeError("restoration failed")
+
+    solver, eq, profiles = fixture(evaluate)
+    eq.solved = False
+    with pytest.raises(KeyError, match="original bug"):
+        solver._backtrack_valid_update(eq, profiles, base, base, np.ones(2))
+    assert eq.solved is False
+    np.testing.assert_array_equal(eq.plasma_psi.ravel(), base)
+
+
+def test_rejected_trial_restores_diverted_core_mask_before_retry():
+    """A rejected trial that mutates diverted_core_mask must not taint retries."""
+    base = np.array([1.0, 2.0])
+    accepted_mask = np.array([[True, False]])
+    seen_masks = []
+
+    def evaluate(plasma, vacuum, profiles):
+        seen_masks.append(profiles.diverted_core_mask)
+        if np.max(vacuum - base) > 0.8:
+            profiles.diverted_core_mask = None
+            profiles.xpt = []
+            return vacuum - base
+        profiles.diverted_core_mask = accepted_mask
+        profiles.xpt = [[1.0, 0.0]]
+        return vacuum - base
+
+    solver, eq, profiles = fixture(evaluate)
+    profiles.diverted_core_mask = accepted_mask
+    _, _, scale = solver._backtrack_valid_update(
+        eq, profiles, base, base, np.ones(2), vary_tokamak=True, require_xpoint=True
+    )
+    assert scale == 0.75
+    assert seen_masks == [accepted_mask, accepted_mask]

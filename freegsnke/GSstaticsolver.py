@@ -964,7 +964,8 @@ class NKGSsolver:
             each explored Krylov direction.
 
         force_up_down_symmetric : bool
-            If True, enforces up-down symmetry at each step.
+            If True, restricts the flux and inner Krylov search to even-in-Z
+            fields, including random restarts and residual evaluations.
 
         verbose : bool
             Enables detailed iteration logging.
@@ -1064,6 +1065,22 @@ class NKGSsolver:
 
         args = [self.tokamak_psi, profiles]
 
+        if force_up_down_symmetric:
+
+            def even_field(values):
+                """Project a flattened grid field onto its even-in-Z part."""
+                values = values.reshape(self.shape)
+                return (0.5 * (values + values[:, ::-1])).reshape(-1)
+
+            def krylov_residual(plasma_psi, tokamak_psi, profiles):
+                """Evaluate the residual within the symmetric search space."""
+                return even_field(
+                    self.F_function(even_field(plasma_psi), tokamak_psi, profiles)
+                )
+
+        else:
+            krylov_residual = self.F_function
+
         # initial Krylov search direction = residual
         starting_direction = np.copy(res0)
 
@@ -1114,9 +1131,13 @@ class NKGSsolver:
                 picard_flag = False
                 self.nksolver.Arnoldi_iteration(
                     x0=trial_plasma_psi.copy(),
-                    dx=starting_direction.copy(),
-                    R0=res0.copy(),
-                    F_function=self.F_function,
+                    dx=(
+                        even_field(starting_direction)
+                        if force_up_down_symmetric
+                        else starting_direction.copy()
+                    ),
+                    R0=even_field(res0) if force_up_down_symmetric else res0.copy(),
+                    F_function=krylov_residual,
                     args=args,
                     step_size=step_size,
                     scaling_with_n=scaling_with_n,

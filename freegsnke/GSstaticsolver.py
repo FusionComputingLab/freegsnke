@@ -825,8 +825,7 @@ class NKGSsolver:
         scale = 1.0
         accepted = False
         last_error = None
-        has_solved = hasattr(eq, "solved")
-        was_solved = eq.solved if has_solved else None
+        was_solved = eq.solved
         has_core_mask = hasattr(profiles, "diverted_core_mask")
         accepted_core_mask = profiles.diverted_core_mask if has_core_mask else None
         try:
@@ -871,8 +870,7 @@ class NKGSsolver:
                         exc_info=True,
                     )
                 finally:
-                    if has_solved:
-                        eq.solved = was_solved
+                    eq.solved = was_solved
 
     def _finalize_forward(self, eq, profiles, plasma_psi):
         """Synchronise the retained field, full residual and derived state."""

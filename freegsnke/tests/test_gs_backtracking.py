@@ -17,7 +17,7 @@ def fixture(evaluate):
     solver.port_critical = lambda eq, profiles: setattr(
         eq, "profile_field", profiles.field.copy()
     )
-    eq = SimpleNamespace(plasma_psi=np.zeros((1, 2)))
+    eq = SimpleNamespace(plasma_psi=np.zeros((1, 2)), solved=False)
     eq.set_plasma_psi = lambda field: setattr(eq, "plasma_psi", field.copy())
     return solver, eq, SimpleNamespace()
 

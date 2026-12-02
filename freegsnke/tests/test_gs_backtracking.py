@@ -95,20 +95,53 @@ def test_valid_reduced_step_preserves_original_reduction():
     np.testing.assert_allclose(profiles.field, point)
 
 
-def test_unrepresentable_step_stops_without_retrying():
-    """A step below floating-point spacing cannot be rescued by shrinking."""
+@pytest.mark.parametrize("inverse", [False, True])
+def test_sub_ulp_valid_initial_step_is_accepted(inverse):
+    """A valid tiny initial step below float spacing must not abort at scale=1."""
     base = np.array([1.0, 2.0])
     calls = []
 
     def evaluate(plasma, vacuum, profiles):
+        point = vacuum if inverse else plasma
+        profiles.field = point.copy()
+        profiles.xpt = [[1.0, 0.0]]
+        calls.append(point.copy())
+        return np.zeros(2)
+
+    solver, eq, profiles = fixture(evaluate)
+    point, residual, scale = solver._backtrack_valid_update(
+        eq,
+        profiles,
+        base,
+        base,
+        np.full(2, 1e-30),
+        vary_tokamak=inverse,
+        require_xpoint=inverse,
+    )
+    assert scale == 1.0
+    assert len(calls) == 1
+    np.testing.assert_array_equal(point, base)
+    np.testing.assert_array_equal(residual, np.zeros(2))
+
+
+def test_unrepresentable_step_stops_without_retrying():
+    """A failed step shrunk below floating-point spacing stops retrying."""
+    base = np.array([1.0, 2.0])
+    step = np.array([0.6 * np.spacing(1.0), 0.0])
+    calls = []
+
+    def evaluate(plasma, vacuum, profiles):
         profiles.field = plasma.copy()
-        calls.append(1)
+        calls.append(plasma.copy())
+        if not np.array_equal(plasma, base):
+            raise ValueError("Invalid geometry")
         return np.ones(2)
 
     solver, eq, profiles = fixture(evaluate)
-    with pytest.raises(RuntimeError):
-        solver._backtrack_valid_update(eq, profiles, base, base, np.full(2, 1e-30))
-    assert len(calls) == 1  # restoration only
+    with pytest.raises(RuntimeError, match="accepted equilibrium restored") as exc_info:
+        solver._backtrack_valid_update(eq, profiles, base, base, step)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert len(calls) == 2  # one failed trial plus state restoration
 
 
 @pytest.mark.parametrize("nonfinite_flux", [False, True])

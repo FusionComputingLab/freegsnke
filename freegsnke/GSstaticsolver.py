@@ -828,7 +828,7 @@ class NKGSsolver:
         try:
             for _ in range(max_attempts):
                 point = base + scale * update
-                if np.array_equal(point, base) and np.any(update):
+                if last_error is not None and np.array_equal(point, base):
                     break  # further reductions cannot change the field
                 try:
                     if not np.all(np.isfinite(point)):

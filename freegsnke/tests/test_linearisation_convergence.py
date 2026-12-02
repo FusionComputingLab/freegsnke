@@ -217,7 +217,7 @@ def test_profile_probe_is_only_reused_if_converged(probe_residual, rescale):
     assert calls[0].kwargs == {"check_convergence": False}
     if repeat:
         np.testing.assert_array_equal(calls[1].args[2], [10.0] if rescale else [0.1])
-        assert calls[1].kwargs == ({} if rescale else {"columns": [0]})
+        assert calls[1].kwargs == {"columns": None if rescale else [0]}
 
 
 @pytest.mark.parametrize("scaled_dI", [0.0, np.inf, np.nan])
@@ -343,7 +343,8 @@ def test_rejected_profile_linearization_does_not_install_unconverged_probes():
     assert solver.dIydtheta_ICs is None
 
 
-def test_failed_relinearise_restores_cached_linearization_and_state():
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_failed_relinearise_restores_cached_linearization_and_state(error):
     solver = column_solver()
     saved_eq1, saved_eq2 = object(), object()
     saved_profiles1, saved_profiles2 = object(), object()
@@ -357,6 +358,20 @@ def test_failed_relinearise_restores_cached_linearization_and_state():
     solver.dIydI_ICs = cached_dIydI
     solver.dRZdI_ICs = cached_dRZdI
     solver.dIydtheta_ICs = cached_dIydtheta
+    solver.dIydI = cached_dIydI.copy()
+    solver.dRZdI = cached_dRZdI.copy()
+    solver.dIydtheta = cached_dIydtheta.copy()
+    solver.dvdId = np.array([[4.0]])
+    solver.dvdtheta = np.array([[5.0]])
+    solver.initial_plasma_descriptors = np.array([6.0])
+    solver.initial_currents_plasma_descriptor = np.array([0.5])
+    solver.initial_profiles_plasma_descriptor = np.array([0.25])
+    solver.final_dtheta_record = np.array([0.1])
+    original_steps = solver.starting_dI.copy()
+    original_currents = solver.current_at_last_linearization.copy()
+    expected_descriptors = solver.new_plasma_descriptors(
+        np.array([1.0]), np.array([1.0])
+    )
     solver._target_relative_tolerance_linearization = 1e-4
     solver._force_core_mask_linearization = False
     solver.plasma_descriptor_function = lambda _: np.zeros(2)
@@ -367,11 +382,22 @@ def test_failed_relinearise_restores_cached_linearization_and_state():
         solver.profiles1 = object()
         solver.profiles2 = object()
         solver.dIydI_ICs = np.array([[99.0]])
-        raise RuntimeError("linearization rejected")
+        solver.dIydI = np.array([[99.0]])
+        solver.dRZdI = np.array([[99.0]])
+        solver.dIydtheta = np.array([[99.0]])
+        solver.dvdId = np.array([[99.0]])
+        solver.dvdtheta = np.array([[99.0]])
+        solver.initial_plasma_descriptors = np.array([99.0])
+        solver.initial_currents_plasma_descriptor = np.array([99.0])
+        solver.initial_profiles_plasma_descriptor = np.array([99.0])
+        solver.starting_dI[:] = 99.0
+        solver.current_at_last_linearization[:] = 99.0
+        solver.final_dtheta_record[:] = 99.0
+        raise error("linearization rejected")
 
     solver.build_linearization = failing_build
 
-    with pytest.raises(RuntimeError, match="linearization rejected"):
+    with pytest.raises(error, match="linearization rejected"):
         solver.relinearise()
 
     assert solver.eq1 is saved_eq1
@@ -381,6 +407,18 @@ def test_failed_relinearise_restores_cached_linearization_and_state():
     assert solver.dIydI_ICs is cached_dIydI
     assert solver.dRZdI_ICs is cached_dRZdI
     assert solver.dIydtheta_ICs is cached_dIydtheta
+    np.testing.assert_array_equal(solver.dIydI, cached_dIydI)
+    np.testing.assert_array_equal(solver.dRZdI, cached_dRZdI)
+    np.testing.assert_array_equal(solver.dIydtheta, cached_dIydtheta)
+    np.testing.assert_array_equal(solver.starting_dI, original_steps)
+    np.testing.assert_array_equal(
+        solver.current_at_last_linearization, original_currents
+    )
+    np.testing.assert_array_equal(solver.final_dtheta_record, [0.1])
+    np.testing.assert_array_equal(
+        solver.new_plasma_descriptors(np.array([1.0]), np.array([1.0])),
+        expected_descriptors,
+    )
 
 
 def test_unrescaled_profile_retry_only_resolves_unconverged_columns():

@@ -2842,28 +2842,20 @@ class nl_solver:
                     if not np.isfinite(row[5])
                     or row[5] > target_relative_tolerance_linearization
                 ]
+                if not rescale:
+                    self.final_dtheta_record = np.copy(self.starting_dtheta)
                 if rescale or unconverged_columns:
-                    if rescale:
-                        checked_results = self._build_dIydtheta_columns(
-                            profiles_copy,
-                            target_relative_tolerance_linearization,
-                            self.final_dtheta_record,
-                            plasma_descriptor_function,
-                        )
-                        accepted_results = checked_results
-                    else:
-                        self.final_dtheta_record = np.copy(self.starting_dtheta)
-                        checked_results = self._build_dIydtheta_columns(
-                            profiles_copy,
-                            target_relative_tolerance_linearization,
-                            self.final_dtheta_record,
-                            plasma_descriptor_function,
-                            columns=unconverged_columns,
-                        )
-                        checked_by_column = {row[0]: row for row in checked_results}
-                        accepted_results = [
-                            checked_by_column.get(row[0], row) for row in column_results
-                        ]
+                    checked_results = self._build_dIydtheta_columns(
+                        profiles_copy,
+                        target_relative_tolerance_linearization,
+                        self.final_dtheta_record,
+                        plasma_descriptor_function,
+                        columns=None if rescale else unconverged_columns,
+                    )
+                    checked_by_column = {row[0]: row for row in checked_results}
+                    column_results = [
+                        checked_by_column.get(row[0], row) for row in column_results
+                    ]
                     for (
                         j,
                         _,
@@ -2889,11 +2881,7 @@ class nl_solver:
                                 relative_change,
                             )
 
-                else:
-                    self.final_dtheta_record = 1.0 * self.starting_dtheta
-                    accepted_results = column_results
-
-                for j, column, _, descriptor_column, _, _ in accepted_results:
+                for j, column, _, descriptor_column, _, _ in column_results:
                     built_dIydtheta[:, j] = column
                     built_dvdtheta[:, j] = descriptor_column
 
@@ -3400,9 +3388,12 @@ class nl_solver:
         original_eq2 = self.eq2.create_auxiliary_equilibrium()
         original_profiles1 = self.profiles1.copy()
         original_profiles2 = self.profiles2.copy()
-        original_dIydI_ICs = self.dIydI_ICs
-        original_dRZdI_ICs = self.dRZdI_ICs
-        original_dIydtheta_ICs = self.dIydtheta_ICs
+        original_state = self.__dict__.copy()
+
+        # Outputs are replaced during rebuilding; isolate the inputs edited in place.
+        self.starting_dI = self.starting_dI.copy()
+        self.current_at_last_linearization = self.current_at_last_linearization.copy()
+        self.final_dtheta_record = self.final_dtheta_record.copy()
 
         # reset previous linearisations
         self.dIydI_ICs = None
@@ -3433,10 +3424,8 @@ class nl_solver:
                 hatIy0=self.blended_hatIy,
                 Myy_hatIy0=self.Myy_hatIy0,
             )
-        except Exception:
-            self.dIydI_ICs = original_dIydI_ICs
-            self.dRZdI_ICs = original_dRZdI_ICs
-            self.dIydtheta_ICs = original_dIydtheta_ICs
+        except BaseException:
+            self.__dict__ = original_state
             raise
         finally:
             # reset internal objects in case modified by above

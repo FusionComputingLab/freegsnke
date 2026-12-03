@@ -44,12 +44,20 @@ class Equilibrium(equilibrium.Equilibrium):
     initialisation of the plasma flux from a file given by the
     ``EQUILIBRIUM_PATH`` environment variable.
 
+    Attributes
+    ----------
+    converged : bool
+        True when the last static solve met its numerical tolerances.
+        Defaults to False before the first solve.
+
     Notes
     -----
     Code that replaces ``plasma_psi`` should use :meth:`set_plasma_psi` so the
     interpolator used by :meth:`psi_func` (and hence ``psiRZ``, ``Br``, ``Bz``
     and related diagnostics) stays consistent with the flux array.
     """
+
+    converged: bool = False
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """Initialise the equilibrium.
@@ -633,6 +641,7 @@ class Equilibrium(equilibrium.Equilibrium):
 
         # attributes the FreeGSNKE sets
         equilibrium.solved = self.solved
+        equilibrium.converged = self.converged
         equilibrium.psi_func_interp = self.psi_func_interp
         equilibrium.nxh = self.nxh
         equilibrium.nyh = self.nyh

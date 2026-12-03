@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from itertools import compress
 from warnings import warn
 
 import numpy as np
@@ -35,6 +36,30 @@ from .inverse import Inverse_optimizer, _solve_regularized_lstsq
 from .multigrid import createMultigridSolver
 
 logger = logging.getLogger(__name__)
+
+
+def _report_static_convergence(
+    mode: str,
+    converged: bool,
+    iterations: int,
+    limit: int,
+    metrics: str,
+    suppress: bool,
+) -> None:
+    """Log the stopping reason and the numerical metrics of the returned state."""
+    level = logging.INFO if converged else logging.WARNING
+    status = "SUCCESS." if converged else "DID NOT CONVERGE."
+    if not converged and iterations >= limit:
+        status += " Iteration limit reached."
+    logger.log(
+        logging.DEBUG if suppress else level,
+        "%s static solve %s %s (%d/%d iterations).",
+        mode,
+        status,
+        metrics,
+        iterations,
+        limit,
+    )
 
 
 class NKGSsolver:
@@ -975,7 +1000,8 @@ class NKGSsolver:
         Notes
         -----
         Updates ``eq.plasma_psi``, the profiles (via ``Jtor``) and the internal
-        convergence diagnostics.
+        convergence diagnostics. ``eq.converged`` records whether the returned
+        plasma flux meets the relative GS residual tolerance.
 
         Geometry backtracking uses at most 32 trials per update. If no valid
         step is found, the accepted equilibrium is restored and a RuntimeError
@@ -993,6 +1019,7 @@ class NKGSsolver:
         nonlinear free-boundary equilibrium problems.
         """
 
+        eq.converged = False
         # suppress overrides verbose
         if suppress:
             verbose = False
@@ -1082,8 +1109,10 @@ class NKGSsolver:
         # Hybrid Picard / Newton–Krylov
         # ------------------------------------------------------------
         iterations = 0
-        while (rel_change > target_relative_tolerance) * (
+        while (
             iterations < max_solving_iterations
+            and np.isfinite(rel_change)
+            and rel_change > target_relative_tolerance
         ):
 
             # --------------------------------------------------------
@@ -1252,26 +1281,18 @@ class NKGSsolver:
         # ------------------------------------------------------------
         # Print output to user
         # ------------------------------------------------------------
-        if rel_change > target_relative_tolerance:
-            summary_level = logging.DEBUG if suppress else logging.WARNING
-            logger.log(
-                summary_level,
-                "Forward static solve DID NOT CONVERGE. Tolerance %.2e (vs. requested %.2e) reached in %d/%d iterations.",
-                rel_change,
-                target_relative_tolerance,
-                int(iterations),
-                int(max_solving_iterations),
-            )
-        else:
-            summary_level = logging.DEBUG if suppress else logging.INFO
-            logger.log(
-                summary_level,
-                "Forward static solve SUCCESS. Tolerance %.2e (vs. requested %.2e) reached in %d/%d iterations.",
-                rel_change,
-                target_relative_tolerance,
-                int(iterations),
-                int(max_solving_iterations),
-            )
+        eq.converged = bool(
+            np.isfinite(self.relative_change)
+            and self.relative_change <= target_relative_tolerance
+        )
+        _report_static_convergence(
+            "Forward",
+            eq.converged,
+            iterations,
+            max_solving_iterations,
+            f"Relative GS residual {self.relative_change:.2e} (target {target_relative_tolerance:.2e})",
+            suppress,
+        )
 
     def get_rel_delta_psit(
         self, delta_current: np.ndarray, profiles: object, vgreen: np.ndarray
@@ -1792,12 +1813,15 @@ class NKGSsolver:
             - Full Jacobian (plasma response included)
 
         Convergence requires BOTH:
-            • GS residual < target_relative_tolerance
-            • Relative tokamak flux update < target_relative_psit_update
+            • GS residual <= target_relative_tolerance
+            • Relative tokamak flux update <= target_relative_psit_update
 
         The solve is therefore a nonlinear block-iterative scheme coupling:
             - Coil optimisation
             - Forward equilibrium solve
+
+        The numerical outcome is stored in ``eq.converged``. Magnetic target
+        errors are assessed separately.
 
         Upon success:
             • eq.plasma_psi contains the converged plasma flux
@@ -1927,6 +1951,7 @@ class NKGSsolver:
           resized to prevent loss of X-points or O-points.
         """
 
+        eq.converged = False
         # suppress overrides verbose output
         if suppress:
             verbose = False
@@ -1943,7 +1968,9 @@ class NKGSsolver:
 
         # track history of relative tokamak flux updates
         self.rel_psit_updates = [max_rel_psit]
+        self.requested_rel_psit_updates: list[float] = []
         previous_rel_delta_psit = 1
+        requested_rel_delta_psit = 1.0
 
         # track constraint loss history
         self.constrain_loss = []
@@ -1987,16 +2014,28 @@ class NKGSsolver:
                 "FAILED to compute GS residual. Try modifying initial guess for plasma_psi or change some coil currents."
             ) from e
 
-        logger.log(log_level, "Initial relative error = %.2e", rel_change_full)
+        logger.log(
+            log_level,
+            "Initial relative GS residual %.2e (target %.2e)",
+            rel_change_full,
+            target_relative_tolerance,
+        )
 
         # ============================================================
         # Main inverse iteration loop
         # ============================================================
         while (
-            (rel_change_full > target_relative_tolerance)
-            + (previous_rel_delta_psit > target_relative_psit_update)
-        ) * (iterations < max_solving_iterations):
-            logger.log(log_level, "Iteration: %d", iterations)
+            iterations < max_solving_iterations
+            and np.isfinite(rel_change_full)
+            and np.isfinite(previous_rel_delta_psit)
+            and not eq.converged
+        ):
+            logger.log(
+                log_level,
+                "Inverse iteration %d/%d",
+                iterations + 1,
+                max_solving_iterations,
+            )
 
             # --------------------------------------------------------
             # Parameter selection depending on proximity to solution
@@ -2048,16 +2087,20 @@ class NKGSsolver:
                 )
 
                 # use complete Jacobian: psi_plasma changes with the coil currents
-                delta_current, loss = self.optimize_currents(
-                    eq=eq,
-                    profiles=profiles,
-                    constrain=constrain,
-                    target_relative_tolerance=target_relative_tolerance,
-                    relative_psit_size=this_max_rel_psit,
-                    l2_reg=l2_reg_fj,
-                    force_up_down_symmetric=force_up_down_symmetric,
-                    verbose=verbose,
-                )
+                try:
+                    delta_current, loss = self.optimize_currents(
+                        eq=eq,
+                        profiles=profiles,
+                        constrain=constrain,
+                        target_relative_tolerance=target_relative_tolerance,
+                        relative_psit_size=this_max_rel_psit,
+                        l2_reg=l2_reg_fj,
+                        force_up_down_symmetric=force_up_down_symmetric,
+                        verbose=verbose,
+                    )
+                finally:
+                    # Building the Jacobian runs a forward solve on this equilibrium.
+                    eq.converged = False
             # use Green's functions (plasma frozen approximation)
             else:
                 logger.log(
@@ -2080,12 +2123,14 @@ class NKGSsolver:
             rel_delta_psit = self.get_rel_delta_psit(
                 delta_current, profiles, eq._vgreen[constrain.control_mask]
             )
+            requested_rel_delta_psit = float(rel_delta_psit)
+            self.requested_rel_psit_updates.append(requested_rel_delta_psit)
 
             # apply damping and cap relative flux change
-            if this_max_rel_psit:
+            if this_max_rel_psit and rel_delta_psit > 0:
                 # resize update to the control currents so to limit the relative change of the tokamak flux to this_max_rel_psit
                 damping *= damping_factor
-                adj_factor = damping * min(1, this_max_rel_psit / rel_delta_psit)
+                adj_factor = damping * min(1.0, this_max_rel_psit / rel_delta_psit)
             else:
                 adj_factor = 1.0
             delta_current *= adj_factor
@@ -2130,14 +2175,17 @@ class NKGSsolver:
             if logger.isEnabledFor(log_level):
                 logger.log(
                     log_level,
-                    "Change in coil currents (being controlled): %s",
-                    [f"{val:.2e}" for val in delta_current],
+                    "Applied coil-current changes [A]: %s",
+                    ", ".join(
+                        f"{label}={change:+.3g}"
+                        for (label, _), change in zip(
+                            compress(eq.tokamak.coils, constrain.control_mask),
+                            delta_current,
+                        )
+                    ),
                 )
-                logger.log(log_level, "Constraint losses = %.2e", loss)
-                logger.log(
-                    log_level,
-                    "Relative update of tokamak psi (in plasma core): %.2e",
-                    previous_rel_delta_psit,
+                logger.debug(
+                    "Current optimiser loss before applying the coil update: %.3e", loss
                 )
 
             # --------------------------------------------------------
@@ -2155,10 +2203,6 @@ class NKGSsolver:
             # --------------------------------------------------------
             # Forward GS solve with updated currents
             # --------------------------------------------------------
-            logger.log(
-                log_level, "Handing off to forward solve (with updated currents)."
-            )
-
             self.forward_solve(
                 eq,
                 profiles,
@@ -2179,8 +2223,39 @@ class NKGSsolver:
             # updated GS residual
             rel_change_full = 1.0 * self.relative_change
             iterations += 1
+            # Replace the inner forward solve's status with the inverse outcome.
+            # Assess step convergence on the undamped optimiser request so step
+            # damping or topology resizing cannot mask an unconverged update.
+            gs_met = (
+                np.isfinite(rel_change_full)
+                and rel_change_full <= target_relative_tolerance
+            )
+            update_met = (
+                np.isfinite(requested_rel_delta_psit)
+                and requested_rel_delta_psit <= target_relative_psit_update
+            )
+            eq.converged = bool(gs_met and update_met)
 
-            logger.log(log_level, "Relative error =  %.2e", rel_change_full)
+            logger.log(
+                log_level,
+                "Inverse iteration %d: relative GS residual %.3e (target %.3e, %s), "
+                "relative tokamak flux update %.3e (target %.3e, %s)",
+                iterations,
+                rel_change_full,
+                target_relative_tolerance,
+                "met" if gs_met else "missed",
+                requested_rel_delta_psit,
+                target_relative_psit_update,
+                "met" if update_met else "missed",
+            )
+            if logger.isEnabledFor(log_level) and isinstance(
+                constrain, Inverse_optimizer
+            ):
+                logger.log(
+                    log_level,
+                    "Fit after forward solve: %s",
+                    constrain._format_constraint_errors(eq),
+                )
 
             # update equilibrium proximity flag
             if rel_change_full < threshold_val:
@@ -2191,26 +2266,41 @@ class NKGSsolver:
         # ============================================================
         # Final reporting
         # ============================================================
-        if rel_change_full > target_relative_tolerance:
-            summary_level = logging.DEBUG if suppress else logging.WARNING
-            logger.log(
-                summary_level,
-                "Inverse static solve DID NOT CONVERGE. Tolerance %.2e (vs. requested %s) reached in %d/%d iterations.",
-                rel_change_full,
-                target_relative_tolerance,
-                int(iterations),
-                int(max_solving_iterations),
+        flux_update = (
+            f"{requested_rel_delta_psit:.2e}" if iterations else "not evaluated"
+        )
+        _report_static_convergence(
+            "Inverse",
+            eq.converged,
+            iterations,
+            max_solving_iterations,
+            f"Relative GS residual {rel_change_full:.2e} (target {target_relative_tolerance:.2e}), "
+            f"relative tokamak flux update {flux_update} (target {target_relative_psit_update:.2e})",
+            suppress,
+        )
+        if isinstance(constrain, Inverse_optimizer):
+            final_errors = constrain.evaluate_constraints(eq)
+            formatted_fit = constrain._format_constraint_errors(
+                eq, errors=final_errors, separator="\n  - "
             )
-        else:
-            summary_level = logging.DEBUG if suppress else logging.INFO
-            logger.log(
-                summary_level,
-                "Inverse static solve SUCCESS. Tolerance %.2e (vs. requested %s) reached in %d/%d iterations.",
-                rel_change_full,
-                target_relative_tolerance,
-                int(iterations),
-                int(max_solving_iterations),
-            )
+            if formatted_fit:
+                summary_level = logging.DEBUG if suppress else logging.INFO
+                logger.log(
+                    summary_level,
+                    "Final constraint fit:\n  - %s",
+                    formatted_fit,
+                )
+            coil_excess = final_errors.get("coil_current_limits", 0.0)
+            psi_norm_excess = final_errors.get("psi_norm_limits", 0.0)
+            if coil_excess > 0.0 or psi_norm_excess > 0.0:
+                warn_level = logging.DEBUG if suppress else logging.WARNING
+                logger.log(
+                    warn_level,
+                    "Inverse solve finished with bound violations "
+                    "(coil_current_limits=%.3e A, psi_norm_limits=%.3e).",
+                    coil_excess,
+                    psi_norm_excess,
+                )
 
     def solve(
         self,
@@ -2289,8 +2379,11 @@ class NKGSsolver:
             (2) Performing forward GS solves to update plasma response
 
         Convergence requires BOTH:
-            • GS residual < target_relative_tolerance
-            • Relative tokamak flux update < target_relative_psit_update
+            • GS residual <= target_relative_tolerance
+            • Relative tokamak flux update <= target_relative_psit_update
+
+        Both modes store the numerical outcome in ``eq.converged``. In inverse
+        mode, magnetic target errors are assessed separately.
 
         Upon convergence:
             eq.plasma_psi contains the final plasma solution
@@ -2410,6 +2503,7 @@ class NKGSsolver:
         • Internally dispatches to `forward_solve` or `inverse_solve`.
         """
 
+        eq.converged = False
         # ensure vectorised currents are in place in tokamak object
         eq.tokamak.getCurrentsVec()
         eq._separatrix_data_flag = False

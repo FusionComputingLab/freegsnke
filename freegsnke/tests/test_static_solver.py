@@ -20,6 +20,14 @@ STATIC_CURRENT_BASELINE = TEST_DATA_DIR / "test_controlCurrents.npy"
 STATIC_PSI_BASELINE = TEST_DATA_DIR / "test_psi.npy"
 
 
+@pytest.mark.parametrize("target", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_forward_solve_rejects_invalid_tolerance_before_solving(target):
+    from freegsnke.GSstaticsolver import NKGSsolver
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        NKGSsolver.forward_solve(None, None, None, target)
+
+
 @pytest.fixture()
 def create_machine():
     # Create the machine, which specifies coil locations

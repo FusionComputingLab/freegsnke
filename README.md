@@ -6,14 +6,14 @@
 # FreeGSNKE: Free-boundary Grad-Shafranov Newton-Krylov Evolve
 
 <div align="center">
-
-[![Tests](https://github.com/FusionComputingLab/freegsnke/actions/workflows/tests.yml/badge.svg)](https://github.com/FusionComputingLab/freegsnke/actions/workflows/tests.yml)
-[![PyPI version](https://img.shields.io/pypi/v/freegsnke.svg)](https://pypi.org/project/freegsnke/)
-[![Python versions](https://img.shields.io/pypi/pyversions/freegsnke.svg)](https://pypi.org/project/freegsnke/)
-[![License: LGPL v3](https://img.shields.io/badge/License-LGPLv3-blue.svg)](https://www.gnu.org/licenses/lgpl-3.0)
-[![Docs](https://img.shields.io/badge/docs-latest-brightgreen.svg)](https://docs.freegsnke.com)
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
-
+  <p>
+    <a href="https://github.com/FusionComputingLab/freegsnke/actions/workflows/tests.yml"><img src="https://github.com/FusionComputingLab/freegsnke/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+    <a href="https://pypi.org/project/freegsnke/"><img src="https://img.shields.io/pypi/v/freegsnke.svg" alt="PyPI version"></a>
+    <a href="https://pypi.org/project/freegsnke/"><img src="https://img.shields.io/pypi/pyversions/freegsnke.svg" alt="Python versions"></a>
+    <a href="https://www.gnu.org/licenses/lgpl-3.0"><img src="https://img.shields.io/badge/License-LGPLv3-blue.svg" alt="License: LGPL v3"></a>
+    <a href="https://docs.freegsnke.com"><img src="https://img.shields.io/badge/docs-latest-brightgreen.svg" alt="Docs"></a>
+    <a href="https://github.com/psf/black"><img src="https://img.shields.io/badge/code%20style-black-000000.svg" alt="Code style: black"></a>
+  </p>
 </div>
 
 FreeGSNKE (pronounced "free-gee-snake") is a **Python**-based code for **simulating the evolution of free-boundary tokamak plasma equilibria**.

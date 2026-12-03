@@ -19,7 +19,11 @@ jobs:
         uses: './.github/actions/cicd-setup'
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Run pytest with coverage
+        if: matrix.python-version == '3.12'
+        run: python -m pytest -v --cov=freegsnke --cov-report=term-missing
       - name: Run pytest
+        if: matrix.python-version != '3.12'
         run: python -m pytest -v
 
   tests:

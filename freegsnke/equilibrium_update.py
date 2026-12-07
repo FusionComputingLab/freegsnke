@@ -21,6 +21,7 @@ along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import logging
 import os
 import pickle
 
@@ -31,6 +32,8 @@ from scipy import interpolate
 from . import critical, equilibrium, limiter_func
 from .build_machine import copy_tokamak
 from .copying import copy_into
+
+logger = logging.getLogger(__name__)
 
 
 class Equilibrium(equilibrium.Equilibrium):
@@ -158,6 +161,8 @@ class Equilibrium(equilibrium.Equilibrium):
         magnetic_probe_path: str | None = None,
         refine_mode: str = "G",
         preserve_currents: bool = True,
+        *,
+        strict_overlap_check: bool = False,
     ) -> Equilibrium:
         """
         Update the equilibrium's tokamak directly and refresh machine-dependent caches.
@@ -195,6 +200,9 @@ class Equilibrium(equilibrium.Equilibrium):
         preserve_currents : bool, optional
             If True, currents for labels that are present in both the old and new
             machine descriptions are copied onto the updated coil objects.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -221,12 +229,18 @@ class Equilibrium(equilibrium.Equilibrium):
             magnetic_probe_path=magnetic_probe_path,
             refine_mode=refine_mode,
             preserve_currents=preserve_currents,
+            strict_overlap_check=strict_overlap_check,
         )
         self.refresh_machine_dependent_state()
         return self
 
     def update_active_coil(
-        self, coil_name: str, active_coil_data: dict, preserve_current: bool = True
+        self,
+        coil_name: str,
+        active_coil_data: dict,
+        preserve_current: bool = True,
+        *,
+        strict_overlap_check: bool = False,
     ) -> Equilibrium:
         """
         Update one active coil/circuit and refresh equilibrium-level coil caches.
@@ -240,6 +254,9 @@ class Equilibrium(equilibrium.Equilibrium):
         preserve_current : bool, optional
             If True, the old current on ``coil_name`` is copied onto the
             replacement coil/circuit. Defaults to True.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -259,11 +276,18 @@ class Equilibrium(equilibrium.Equilibrium):
             coil_name=coil_name,
             active_coil_data=active_coil_data,
             preserve_current=preserve_current,
+            strict_overlap_check=strict_overlap_check,
         )
         self.refresh_machine_dependent_state(refresh_limiter=False)
         return self
 
-    def add_active_coil(self, coil_name: str, active_coil_data: dict) -> Equilibrium:
+    def add_active_coil(
+        self,
+        coil_name: str,
+        active_coil_data: dict,
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Equilibrium:
         """
         Add one new active coil/circuit and extend equilibrium-level coil caches.
 
@@ -273,6 +297,9 @@ class Equilibrium(equilibrium.Equilibrium):
             Label for the new active coil/circuit.
         active_coil_data : dict
             Machine-description entry for the new active coil/circuit.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -289,7 +316,9 @@ class Equilibrium(equilibrium.Equilibrium):
         """
 
         self.tokamak.add_active_coil(
-            coil_name=coil_name, active_coil_data=active_coil_data
+            coil_name=coil_name,
+            active_coil_data=active_coil_data,
+            strict_overlap_check=strict_overlap_check,
         )
         insert_index = self.tokamak.coil_order[coil_name]
         coil = self.tokamak[coil_name]
@@ -352,6 +381,8 @@ class Equilibrium(equilibrium.Equilibrium):
         passive_data: dict,
         preserve_current: bool = True,
         refine_mode: str = "G",
+        *,
+        strict_overlap_check: bool = False,
     ) -> Equilibrium:
         """
         Update one passive structure and refresh equilibrium-level coil caches.
@@ -368,6 +399,9 @@ class Equilibrium(equilibrium.Equilibrium):
         refine_mode : str, optional
             Refinement mode for extended (polygonal) passive structures.
             Defaults to ``"G"``.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -389,12 +423,18 @@ class Equilibrium(equilibrium.Equilibrium):
             passive_data=passive_data,
             preserve_current=preserve_current,
             refine_mode=refine_mode,
+            strict_overlap_check=strict_overlap_check,
         )
         self.refresh_machine_dependent_state(refresh_limiter=False)
         return self
 
     def add_passive_structure(
-        self, passive_data: dict, name: str | None = None, refine_mode: str = "G"
+        self,
+        passive_data: dict,
+        name: str | None = None,
+        refine_mode: str = "G",
+        *,
+        strict_overlap_check: bool = False,
     ) -> Equilibrium:
         """
         Add one new passive structure and extend equilibrium-level coil caches.
@@ -410,6 +450,9 @@ class Equilibrium(equilibrium.Equilibrium):
         refine_mode : str, optional
             Refinement mode for extended (polygonal) passive structures.
             Defaults to ``"G"``.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -426,7 +469,10 @@ class Equilibrium(equilibrium.Equilibrium):
         """
 
         self.tokamak.add_passive_structure(
-            passive_data=passive_data, name=name, refine_mode=refine_mode
+            passive_data=passive_data,
+            name=name,
+            refine_mode=refine_mode,
+            strict_overlap_check=strict_overlap_check,
         )
         added_name = self.tokamak.coils_list[-1]
         coil = self.tokamak[added_name]
@@ -822,13 +868,14 @@ class Equilibrium(equilibrium.Equilibrium):
                 self.gmod += np.log(1.5)
                 n_up += 1
         if opoint_flag == False:
-            print("O-point could not be generated by simply scaling up psi_plasma.")
-            print("Manual initialization advised.")
+            logger.warning(
+                "O-point could not be generated by simply scaling up psi_plasma. Manual initialization advised."
+            )
             return
 
         # O-point is in place
         xpoint_flag = len(xpt) > 0
-        print("O-point is in place. Flag for X-point in place =", xpoint_flag)
+        logger.info("O-point is in place. Flag for X-point in place = %s", xpoint_flag)
         n_plasma_psi = self.plasma_psi.copy()
         n_exp = 0
         if (xpoint_flag == False) and (n_exp < 10):
@@ -850,18 +897,16 @@ class Equilibrium(equilibrium.Equilibrium):
                     self.gmod *= 1.1
                 except:
                     # here if exponentiation causes the o-point to disappear
-                    print(
-                        "Failed to introduce an xpoint on the domain by exponentiating psi_plasma."
+                    logger.warning(
+                        "Failed to introduce an xpoint on the domain by exponentiating psi_plasma. Manual initialization advised."
                     )
-                    print("Manual initialization advised.")
                     return
 
         # assign from exponentiation if successful
         if xpoint_flag == False:
-            print(
-                "Failed to introduce an xpoint on the domain by exponentiating psi_plasma."
+            logger.warning(
+                "Failed to introduce an xpoint on the domain by exponentiating psi_plasma. Manual initialization advised."
             )
-            print("Manual initialization advised.")
         else:
             self.plasma_psi = n_plasma_psi.copy()
 
@@ -877,7 +922,9 @@ class Equilibrium(equilibrium.Equilibrium):
             )
             limiter_size = np.sum(self.mask_inside_limiter)
             diverted_size = np.sum(diverted_core_mask)
-            print("Size of the diverted core in number of domain pts =", diverted_size)
+            logger.info(
+                "Size of the diverted core in number of domain pts = %s", diverted_size
+            )
 
             diverted_flag = diverted_size > 0.5 * limiter_size
             while diverted_flag == False and n_up < 6:
@@ -902,7 +949,7 @@ class Equilibrium(equilibrium.Equilibrium):
                         xpt,
                     )
                     diverted_size = np.sum(diverted_core_mask)
-                    print("diverted_size", diverted_size)
+                    logger.debug("diverted_size: %s", diverted_size)
                 # except:
                 #     diverted_flag = True
 
@@ -944,8 +991,8 @@ class Equilibrium(equilibrium.Equilibrium):
             > 1e-5
         )
         if check:
-            print(
-                "Dicrepancy between psi_func and plasma_psi detected. psi_func has been re-set."
+            logger.debug(
+                "Discrepancy between psi_func and plasma_psi detected. psi_func has been reset."
             )
             self._refresh_plasma_psi_interpolator()
 
@@ -997,6 +1044,6 @@ class Equilibrium(equilibrium.Equilibrium):
         # extract the values on the grid given in the eq object (this is the initial guess)
         self.set_plasma_psi(plasma_psi_func(self.R, self.Z, grid=False))
 
-        print(
+        logger.info(
             "Initial guess for plasma flux initialised using file provided at EQUILIBRIUM_PATH."
         )

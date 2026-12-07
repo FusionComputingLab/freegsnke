@@ -307,7 +307,8 @@ class Jtor_universal:
         Raises
         ------
         ValueError
-            If there is no local maximum of the flux inside the limiter region.
+            If there is no local maximum of the flux inside the limiter region,
+            or if no closed flux contour encloses it.
         """
 
         # prepare psi_map to use
@@ -364,6 +365,10 @@ class Jtor_universal:
             idx = -1
             while region_found is False:
                 idx += 1
+                if idx >= len(regions_order):
+                    raise ValueError(
+                        "No closed flux contour enclosing the O-point inside the limiter."
+                    )
                 path = Path(all_regions[regions_order[idx]])
                 region_found = path.contains_point(idx_valid_max)
             # check if any excluded points have been included

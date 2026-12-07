@@ -1,26 +1,27 @@
 """
-Defines class that represents the virtual circuits. 
+Defines class that represents the virtual circuits.
 
 Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
 
 This file is part of FreeGSNKE.
+
+FreeGSNKE is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
 FreeGSNKE is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 GNU Lesser General Public License for more details.
 
-FreeGSNKE is free software: you can redistribute it and/or modify
-it under the terms of the GNU Lesser General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-  
 You should have received a copy of the GNU Lesser General Public License
-along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>. 
+along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 """
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
@@ -29,10 +30,14 @@ from typing import Callable
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+logger = logging.getLogger(__name__)
+
 _parallel_virtual_circuit_handler = None
 
 
-def _build_shape_matrix_column_worker(arguments):
+def _build_shape_matrix_column_worker(
+    arguments: tuple[int, list[str], float, float],
+) -> tuple[int, float, np.ndarray]:
     """
     Build one virtual-circuit shape-matrix column in a worker process.
 
@@ -44,8 +49,9 @@ def _build_shape_matrix_column_worker(arguments):
 
     Returns
     -------
-    object
-        The computed shape-matrix column.
+    tuple[int, float, np.ndarray]
+        ``(j, final_dI, shape_matrix_column)`` as returned by
+        ``_build_shape_matrix_column``.
     """
     return _parallel_virtual_circuit_handler._build_shape_matrix_column(*arguments)
 
@@ -112,10 +118,6 @@ class VirtualCircuitHandling:
     ) -> None:
         """
         Initialises the virtual circuits.
-
-        Parameters
-        ----------
-
         """
 
         # name to store the VC under
@@ -133,10 +135,6 @@ class VirtualCircuitHandling:
             The static Grad-Shafranov solver object.
         target_relative_tolerance : float
             Target relative tolerance to be met by the solver.
-
-        Returns
-        -------
-        None
             Modifies the class object in place.
         """
 
@@ -154,10 +152,6 @@ class VirtualCircuitHandling:
             The equilibrium object.
         coils : list
             List of strings containing the names of the coil currents to be stored.
-
-        Returns
-        -------
-        None
             Modifies the class object in place.
         """
 
@@ -183,12 +177,7 @@ class VirtualCircuitHandling:
         coils : list
             List of strings containing the names of the coil currents to be assigned.
         eq : object
-            The equilibrium object.
-
-        Returns
-        -------
-        None
-            Modifies the class object in place.
+            The equilibrium object, modified in place.
         """
 
         # directly assign the currents
@@ -214,10 +203,10 @@ class VirtualCircuitHandling:
         target_relative_tolerance : float
             Target relative tolerance to be met by the solver.
 
-        Returns
-        -------
-        None
-            Modifies the class (and other private) object(s) in place.
+        Raises
+        ------
+        AttributeError
+            If the solver has not been defined (see ``define_solver``).
         """
 
         # assign currents
@@ -267,10 +256,11 @@ class VirtualCircuitHandling:
         max_curr : float, optional, by default 300
             If inferred current value is above max_curr, clip to max_curr.
 
-        Returns
-        -------
-        None
-            Modifies the class (and other private) object(s) in place.
+        Raises
+        ------
+        ZeroDivisionError
+            If the plasma current change from the initial perturbation is
+            near zero, so no finite-difference slope can be inferred.
         """
 
         # copy of currents
@@ -333,9 +323,9 @@ class VirtualCircuitHandling:
             i.e. d(targets)/dI_j.
         """
 
-        # print some output
-        if verbose:
-            print(f"Coil {coils[j]}")
+        # log progress
+        log_level = logging.INFO if verbose else logging.DEBUG
+        logger.log(log_level, "Coil %s", coils[j])
 
         # store dI
         final_dI = 1.0 * self.final_dI_record[j]
@@ -368,9 +358,14 @@ class VirtualCircuitHandling:
 
         Parameters
         ----------
-        arguments : tuple[int, list[str], float, float]
-            ``(j, coils, target_dIy, starting_dI)``, unpacked and passed to
-            ``_parallel_virtual_circuit_handler._build_shape_matrix_column``.
+        j : int
+            Index of the coil current to perturb.
+        coils : list[str]
+            Names of the coil currents.
+        target_dIy : float
+            Target norm of delta(I_y) used for the finite-difference derivative.
+        starting_dI : float
+            Initial delta(I_j) used to infer the slope.
 
         Returns
         -------
@@ -480,21 +475,27 @@ class VirtualCircuitHandling:
         -------
         inverse : np.ndarray
             inverse of matrix
+
+        Raises
+        ------
+        ValueError
+            If ``tikhonov_lambda`` is not 1d or a 2d diagonal matrix, or its
+            size is inconsistent with the number of columns of ``matrix``.
         """
 
         # convert tensorflow to numpy
         matrix = np.asarray(matrix)
 
+        log_level = logging.INFO if verbose else logging.DEBUG
+
         # use regular moore-penrose pseudo inverse
         if tikhonov_lambda is None:
-            if verbose:
-                print("VC computing using Moore-Penrose pseudoinverse.")
+            logger.log(log_level, "VC computing using Moore-Penrose pseudoinverse.")
             inverse = np.linalg.pinv(matrix)
 
         # use tikhonov regularisation in the inverse calculation
         else:
-            if verbose:
-                print("VC computed using Tikhonov regularised inverse. ")
+            logger.log(log_level, "VC computed using Tikhonov regularised inverse.")
             tikhonov_lambda = np.asarray(
                 tikhonov_lambda
             )  # convert tensorflow to numpy.
@@ -586,11 +587,13 @@ class VirtualCircuitHandling:
             Number of worker processes used to build independent shape-matrix
             columns. A value of 1 retains the serial calculation.
 
-        Returns
-        -------
-        None
-            Modifies the class (and other private) object(s) in place.
-
+        Raises
+        ------
+        ValueError
+            If ``target_calculator`` or ``target_names`` is missing or inconsistent,
+            or ``n_vc_workers`` is not a positive integer.
+        AttributeError
+            If the solver has not been defined (see ``define_solver``).
         """
 
         # store original currents
@@ -642,10 +645,13 @@ class VirtualCircuitHandling:
                 starting_dI > min_starting_dI, starting_dI, min_starting_dI
             )
 
-        if verbose:
-            print("--- Stage one ---")
-            print(
-                f"Re-sizing each initial coil current shift so that it produces a {np.round(target_dIy*100,2)}% change in plasma current density from the input equilibrium."
+        log_level = logging.INFO if verbose else logging.DEBUG
+        if logger.isEnabledFor(log_level):
+            logger.log(log_level, "--- Stage one ---")
+            logger.log(
+                log_level,
+                "Re-sizing each initial coil current shift so that it produces a %.2f%% change in plasma current density from the input equilibrium.",
+                np.round(target_dIy * 100, 2),
             )
 
         # storage matrices
@@ -662,15 +668,20 @@ class VirtualCircuitHandling:
             # with norm(delta(I_y)) = target_dIy
             for j in np.arange(len(coils)):
                 self.prepare_build_dIydI_j(j, coils, target_dIy, starting_dI[j])
-                if verbose:
-                    print(
-                        f"Coil {coils[j]} (original current shift = {np.round(starting_dI[j],2)} [A] --> scaled current shift {np.round(self.final_dI_record[j],2)} [A])."
+                if logger.isEnabledFor(log_level):
+                    logger.log(
+                        log_level,
+                        "Coil %s (original current shift = %.2f [A] --> scaled current shift %.2f [A]).",
+                        coils[j],
+                        np.round(starting_dI[j], 2),
+                        np.round(self.final_dI_record[j], 2),
                     )
 
-            if verbose:
-                print("--- Stage two ---")
-                print(
-                    "Building the shape matrix (Jacobian) of the shape parameter changes wrt scaled current shifts for each coil:"
+            if logger.isEnabledFor(log_level):
+                logger.log(log_level, "--- Stage two ---")
+                logger.log(
+                    log_level,
+                    "Building the shape matrix (Jacobian) of the shape parameter changes wrt scaled current shifts for each coil:",
                 )
 
             # for each coil, build the Jacobian using the value of delta(I_j) inferred earlier
@@ -679,9 +690,11 @@ class VirtualCircuitHandling:
                 # each shape matrix row is derivative of targets wrt the final coil current change
                 shape_matrix[:, j] = self.build_dIydI_j(j, coils, verbose)
         else:
-            if verbose:
-                print(
-                    f"Building shape matrix columns with {min(n_vc_workers, len(coils))} worker processes."
+            if logger.isEnabledFor(log_level):
+                logger.log(
+                    log_level,
+                    "Building shape matrix columns with %d worker processes.",
+                    min(n_vc_workers, len(coils)),
                 )
 
             column_results = self._build_shape_matrix_columns(
@@ -693,19 +706,26 @@ class VirtualCircuitHandling:
             for j, final_dI, column in column_results:
                 self.final_dI_record[j] = final_dI
                 shape_matrix[:, j] = column
-                if verbose:
-                    print(
-                        f"Coil {coils[j]} (original current shift = {np.round(starting_dI[j],2)} [A] --> scaled current shift {np.round(final_dI,2)} [A])."
+                if logger.isEnabledFor(log_level):
+                    logger.log(
+                        log_level,
+                        "Coil %s (original current shift = %.2f [A] --> scaled current shift %.2f [A]).",
+                        coils[j],
+                        np.round(starting_dI[j], 2),
+                        np.round(final_dI, 2),
                     )
 
         # store the data in its own (new) class
         if name is None:
             name = self.default_VC_name
 
-        if verbose:
-            print("--- Stage three ---")
-            print("Inverting the shape matrix to get the virtual circuit matrix.")
-            print(f"VC object stored under name: '{name}'.")
+        if logger.isEnabledFor(log_level):
+            logger.log(log_level, "--- Stage three ---")
+            logger.log(
+                log_level,
+                "Inverting the shape matrix to get the virtual circuit matrix.",
+            )
+            logger.log(log_level, "VC object stored under name: '%s'.", name)
 
         # vc_matrix is the pseudo inverse of shape_matrix
         vc_matrix = self.calculate_matrix_inverse(
@@ -766,6 +786,14 @@ class VirtualCircuitHandling:
             Array of new target values.
         np.array
             Array of old target values.
+
+        Raises
+        ------
+        ValueError
+            If the length of ``requested_target_shifts`` does not match the
+            targets of ``VC_object``.
+        AttributeError
+            If the solver has not been defined (see ``define_solver``).
         """
 
         # verify targets, coils, and shifts all match those used to generate VCs
@@ -782,9 +810,10 @@ class VirtualCircuitHandling:
             VC_object.shape_matrix, np.array(requested_target_shifts), rcond=None
         )[0]
 
-        if verbose:
-            print(f"Currents shifts from VCs:")
-            print(f"{VC_object.coils} = {current_shifts}.")
+        log_level = logging.INFO if verbose else logging.DEBUG
+        if logger.isEnabledFor(log_level):
+            logger.log(log_level, "Currents shifts from VCs:")
+            logger.log(log_level, "%s = %s.", VC_object.coils, current_shifts)
 
         # re-solve static GS problem (to make sure it's solved already)
         try:
@@ -827,10 +856,13 @@ class VirtualCircuitHandling:
         # calculate new target values and the difference vs. the old
         new_target_values = VC_object.target_calculator(eq_new)
 
-        if verbose:
-            print(f"Targets shifts from VCs:")
-            print(
-                f"{VC_object.target_names} = {new_target_values - old_target_values}."
+        if logger.isEnabledFor(log_level):
+            logger.log(log_level, "Targets shifts from VCs:")
+            logger.log(
+                log_level,
+                "%s = %s.",
+                VC_object.target_names,
+                new_target_values - old_target_values,
             )
 
         return eq_new, profiles_new, new_target_values, old_target_values

@@ -85,6 +85,7 @@ examples/*_.ipynb
 examples/displacements*
 examples/example_nonlinear_evolution_diverted_*
 examples/control_pickles/*
+work/
 
 # Generated or local machine configuration files
 machine_configs/_*

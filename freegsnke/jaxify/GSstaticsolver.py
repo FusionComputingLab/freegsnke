@@ -3,7 +3,6 @@ from functools import partial
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import lineax as lx
 import numpy as np
 
 from . import gs_solver, nk_solver
@@ -12,15 +11,21 @@ from .plasma_domain import build_plasma_domain
 
 
 class KrylovSolver(eqx.Module):
-    solver: lx.GMRES = eqx.field(static=True)
+    """A^-1 b by JAX GMRES wrapped in custom_linear_solve: the transpose solve is
+    GMRES on the transposed operator, so the solve can be differentiated in both
+    modes (a bare jax.scipy.sparse.linalg.gmres cannot be transposed: its
+    tolerance depends on b)."""
+
+    tol: float = eqx.field(static=True)
 
     def __init__(self, tol):
-        self.solver = lx.GMRES(atol=tol, rtol=tol, restart=20)
+        self.tol = tol
 
     def __call__(self, A, b):
-        operator = lx.FunctionLinearOperator(A, b)
-        solution = lx.linear_solve(operator, b, solver=self.solver)
-        return solution.value
+        gmres = lambda op, r: jax.scipy.sparse.linalg.gmres(
+            op, r, tol=self.tol, atol=self.tol, restart=20
+        )[0]
+        return jax.lax.custom_linear_solve(A, b, solve=gmres, transpose_solve=gmres)
 
 
 class NKGSsolver(eqx.Module):
@@ -310,6 +315,37 @@ class NKGSsolver(eqx.Module):
         return rhs
 
     @jax.jit
+    def F_function(self, plasma_psi, tokamak_psi, profilePars):
+        """Nonlinear Grad Shafranov equation written as a root problem
+        F(plasma_psi) \equiv plasma_psi - \delta*^{-1}( J(plasma_psi + tokamak_psi))
+
+        The plasma_psi that solves the Grad Shafranov problem satisfies
+        F(plasma_psi) = 0
+
+
+        Parameters
+        ----------
+        plasma_psi : np.array of size eq.nx*eq.ny
+            magnetic flux due to the plasma
+        tokamak_psi : np.array of size eq.nx*eq.ny
+            magnetic flux due to the tokamak alone, including all metal currents,
+            in both active coils and passive structures
+        profiles : freeGS profile object
+            profile object describing target plasma properties,
+            used to calculate current density jtor
+
+        Returns
+        -------
+        residual : np.array of size eq.nx*eq.ny
+            residual of the GS equation
+        """
+        psi = plasma_psi + tokamak_psi
+        rhs = self.freeboundary(profilePars, psi)
+        residual = plasma_psi - self.linear_GS_solver(rhs)
+
+        return residual
+
+    @jax.jit
     def F_function2(self, plasma_psi, tokamak_psi, profilePars):
         """
         Nonlinear Grad Shafranov equation written as a root problem
@@ -347,37 +383,6 @@ class NKGSsolver(eqx.Module):
         resid = resid.at[:, -1].set(ppsi[:, -1] - rhs[:, -1])
 
         return resid.reshape(-1)
-
-    @jax.jit
-    def F_function(self, plasma_psi, tokamak_psi, profilePars):
-        """Nonlinear Grad Shafranov equation written as a root problem
-        F(plasma_psi) \equiv plasma_psi - \delta*^{-1}( J(plasma_psi + tokamak_psi))
-
-        The plasma_psi that solves the Grad Shafranov problem satisfies
-        F(plasma_psi) = 0
-
-
-        Parameters
-        ----------
-        plasma_psi : np.array of size eq.nx*eq.ny
-            magnetic flux due to the plasma
-        tokamak_psi : np.array of size eq.nx*eq.ny
-            magnetic flux due to the tokamak alone, including all metal currents,
-            in both active coils and passive structures
-        profiles : freeGS profile object
-            profile object describing target plasma properties,
-            used to calculate current density jtor
-
-        Returns
-        -------
-        residual : np.array of size eq.nx*eq.ny
-            residual of the GS equation
-        """
-        psi = plasma_psi + tokamak_psi
-        rhs = self.freeboundary(profilePars, psi)
-        residual = plasma_psi - self.linear_GS_solver(rhs)
-
-        return residual
 
     @jax.jit
     def relative_norm_residual(self, res, psi):

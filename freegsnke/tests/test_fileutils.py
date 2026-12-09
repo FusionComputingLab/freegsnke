@@ -25,7 +25,7 @@ from freegsnke import _fileutils
 
 try:
     from io import StringIO
-except:
+except ImportError:
     # Python 2
     from StringIO import StringIO
 

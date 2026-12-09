@@ -1,32 +1,40 @@
 """
-Module for solving the static forward and inverse GS problems. 
+Module for solving the static forward and inverse GS problems.
 
 Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
 
 This file is part of FreeGSNKE.
-
-FreeGSNKE is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU Lesser General Public License for more details.
 
 FreeGSNKE is free software: you can redistribute it and/or modify
 it under the terms of the GNU Lesser General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
+FreeGSNKE is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Lesser General Public License for more details.
+
 You should have received a copy of the GNU Lesser General Public License
-along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.
+along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 """
 
+from __future__ import annotations
+
+import logging
 from copy import deepcopy
+from warnings import warn
 
-import freegs4e
 import numpy as np
-from freegs4e.gradshafranov import Greens
 
+from . import gradshafranov, multigrid
 from . import nk_solver_H as nk_solver
-from .inverse import _solve_regularized_lstsq
+from .gradshafranov import Greens
+from .gs_solver import GSDSTSolver, GSLUSolver
+from .inverse import Inverse_optimizer, _solve_regularized_lstsq
+from .multigrid import createMultigridSolver
+
+logger = logging.getLogger(__name__)
 
 
 class NKGSsolver:
@@ -70,12 +78,16 @@ class NKGSsolver:
 
     def __init__(
         self,
-        eq,
-        l2_reg=1e-6,
-        collinearity_reg=1e-6,
-        seed=42,
-        gs_operator_order=4,
-    ):
+        eq: object,
+        l2_reg: float = 1e-6,
+        collinearity_reg: float = 1e-6,
+        seed: int = 42,
+        gs_operator_order: int | None = None,
+        cache_greens: bool = True,
+        solver_type: str = "LUsparse",
+        mg_kwargs: dict | None = None,
+        max_batch_size: int | float = 2_000_000_000,
+    ) -> None:
         """
         Initialise the Grad–Shafranov nonlinear solver.
 
@@ -89,38 +101,51 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : FreeGSNKE equilibrium object
-            Defines the computational domain and geometry.
-
-            Required attributes:
-                eq.R : 2D radial grid
-                eq.Z : 2D vertical grid
-
-            The solver grid is fixed to this domain.
-
-        l2_reg : float, optional (default=1e-6)
-            Tikhonov regularisation coefficient applied to
-            nonlinear least-squares systems.
-
-        collinearity_reg : float, optional (default=1e-6)
-            Additional regularisation penalising collinear
-            search directions in Krylov space.
-            Improves numerical stability of NK iteration.
-
-        seed : int, optional (default=42)
-            Random number generator seed used for:
-                • Krylov perturbation generation
-                • Directional exploration in nonlinear solve
-
-        gs_operator_order : {2, 4}, optional (default=4)
+        eq : object
+            Equilibrium object defining the computational domain and geometry.
+            Must provide the 2D grids ``eq.R`` (radial) and ``eq.Z`` (vertical) and
+            ``eq.limiter_handler``. The solver grid is fixed to this domain.
+        l2_reg : float, optional
+            Tikhonov regularisation coefficient applied to nonlinear
+            least-squares systems.
+        collinearity_reg : float, optional
+            Additional regularisation penalising collinear search directions in
+            Krylov space. Improves numerical stability of NK iteration.
+        seed : int, optional
+            Random number generator seed used for Krylov perturbation generation
+            and directional exploration in the nonlinear solve.
+        gs_operator_order : {2, 4, None}, optional (default=None)
             Finite-difference order of the linear Grad-Shafranov operator.
-            Fourth order is more accurate; second order reduces sparse matrix
-            construction and factorisation costs when that accuracy trade-off
-            is acceptable.
+            Fourth order is more accurate; second order may reduce execution
+            time. Default is the highest value supported by `solver_type`. It
+            is STRONGLY recommended to leave the default value.
+        cache_greens : bool, optional (default=True)
+            Determines whether the Greens function should be pre-calculated and
+            stored, or re-calculated every time the boundary flux is computed
+            (reducing memory usage by up to an order of magnitude).
+        solver_type: str, optional (default='LUsparse')
+            The type of linear solver to use for the GS equation. Supported
+            options are 'LUsparse', 'DST', 'multigrid'. 'LUsparse' supports
+            order 2,4. The 'DST' solver is faster, but only supports order 2.
+            Use of 'multigrid' is discouraged and is planned to be deprecated.
+        mg_kwargs: dict|None, optional (default = None)
+            dict with optional keyword arguments to pass to
+            `freegsnke.multigrid.createMultigridSolver` during multigrid solver
+            initialization. Ignored whenever `solver_type` != 'multigrid'.
+        max_batch_size : int|float, optional (default=2_000_000_000)
+            Sets a maximum size (number of entries) for the batches of the Greens function when calculating the
+            boundary flux, allowing for further reduction in memory footprint. Only applicable when
+            `cache_greens=False`, ignored otherwise. Float type values supported for convenience (to allow for
+            use of scientific notation, e.g. `max_batch_size=2e9`).
+
+        Raises
+        ------
+        ValueError
+            If `gs_operator_order` is not 2 or 4.
 
         Attributes
         ----------
-        self.R, self.Z : ndarray
+        self.R, self.Z : np.ndarray
             Computational grid coordinates.
 
         self.nx, self.ny : int
@@ -130,7 +155,7 @@ class NKGSsolver:
             Differential area element used for integration.
 
         self.linear_GS_solver
-            Multigrid solver for linearised GS equation.
+            Numerical solver for linearised GS equation.
 
         self.greenfunc
             Boundary response Green's function matrix for source points inside
@@ -165,14 +190,6 @@ class NKGSsolver:
         dZ = Z[0, 1] - Z[0, 0]
         self.dRdZ = dR * dZ
 
-        if gs_operator_order == 2:
-            gs_operator = freegs4e.gradshafranov.GSsparse
-        elif gs_operator_order == 4:
-            gs_operator = freegs4e.gradshafranov.GSsparse4thOrder
-        else:
-            raise ValueError("gs_operator_order must be either 2 or 4")
-        self.gs_operator_order = gs_operator_order
-
         # nonlinear solver backend
         self.nksolver = nk_solver.nksolver(
             problem_dimension=self.nx * self.ny,
@@ -180,16 +197,8 @@ class NKGSsolver:
             collinearity_reg=collinearity_reg,
         )
 
-        # linear GS solver used inside nonlinear iteration
-        self.linear_GS_solver = freegs4e.multigrid.createVcycle(
-            nx,
-            ny,
-            gs_operator(eq.R[0, 0], eq.R[-1, 0], eq.Z[0, 0], eq.Z[0, -1]),
-            nlevels=1,
-            ncycle=1,
-            niter=2,
-            direct=True,
-        )
+        # define the GS linear solver (del*Psi=RHS with fixed RHS)
+        self.configureLinearSolver(solver_type, gs_operator_order, mg_kwargs)
 
         # collect boundary grid indices for Dirichlet conditions
         bndry_indices = np.concatenate(
@@ -202,51 +211,272 @@ class NKGSsolver:
         )
         self.bndry_indices = bndry_indices
 
-        # Plasma current is confined inside the limiter, so only those Green
-        # columns contribute to the free-boundary condition.
-        self.plasma_source_mask = np.asarray(
-            eq.limiter_handler.mask_inside_limiter, dtype=bool
-        )
-        self.greenfunc = self._build_boundary_green(self.plasma_source_mask)
+        # Cache Greens function if necessary
+        if cache_greens:
+            self.greenfunc = self._build_full_boundary_greens()
+            self._max_batch_size = None
+        else:
+            self.greenfunc = None
+            self._max_batch_size = int(max_batch_size)
 
         # Precompute geometric RHS coefficient
         # Comes from GS equation:
         # Δψ = - μ₀ R Jtor
-        self.rhs_before_jtor = -freegs4e.gradshafranov.mu0 * eq.R
+        self.rhs_before_jtor = -gradshafranov.mu0 * eq.R
 
         # random generator used for NK search direction exploration
         self.rng = np.random.default_rng(seed=seed)
 
-    def _build_boundary_green(self, source_mask):
-        """Build the boundary Green matrix for a selected set of source points."""
-        source_indices = np.flatnonzero(source_mask)
-        boundary_indices = np.ravel_multi_index(
-            (self.bndry_indices[:, 0], self.bndry_indices[:, 1]),
-            (self.nx, self.ny),
+    def _build_full_boundary_greens(self) -> np.ndarray:
+        """
+        Calculates the Greens function giving the responses of boundary nodes to internal nodes:
+        Jtor(R',Z') → ψ_boundary(R,Z)
+
+        Fills the array sequentially to optimize memory usage.
+
+        Returns
+        -------
+        np.ndarray
+            3D array of shape (n_boundary_points, nx, ny) mapping source plasma
+            current density to boundary flux.
+        """
+
+        bndry_indices = self.bndry_indices
+        n_bndry_nodes = bndry_indices.shape[0]
+
+        R_1D = self.R[:, 0]
+        Z_1D = self.Z[0, :]
+
+        # Pre-allocate full array
+        greenfunc = np.empty(
+            (n_bndry_nodes, self.R.shape[0], self.R.shape[1]),
         )
-        flat_R = self.R.reshape(-1)
-        flat_Z = self.Z.reshape(-1)
-        greenfunc = Greens(
-            flat_R[source_indices][np.newaxis, :],
-            flat_Z[source_indices][np.newaxis, :],
-            flat_R[boundary_indices][:, np.newaxis],
-            flat_Z[boundary_indices][:, np.newaxis],
+
+        # Computation is performed in batches, to limit memory consumption
+        # Batches correspond to slices over ROWS of the Green's function
+
+        num_batches = 16  # fine-tuned to balance memory vs. compute needs
+        batch_len = n_bndry_nodes // num_batches  # number of rows in the batch
+
+        for i in range(num_batches):
+
+            start = i * batch_len
+            end = start + batch_len
+            end = (
+                end if i != num_batches - 1 else n_bndry_nodes
+            )  # last batch gets the remainder
+
+            # Fill up slice of greenfunc in-place. Applies dRdZ factor automatically.
+            Greens(
+                self.R[np.newaxis, :, :],
+                self.Z[np.newaxis, :, :],
+                R_1D[bndry_indices[:, 0]][start:end, np.newaxis, np.newaxis],
+                Z_1D[bndry_indices[:, 1]][start:end, np.newaxis, np.newaxis],
+                scale_factor=self.dRdZ,
+                out=greenfunc[start:end, :, :],
+            )
+
+            # filter out Greens(x,y;x,y), to prevent infinity/NaNs
+            greenfunc[start:end, bndry_indices[:, 0], bndry_indices[:, 1]] = 0
+
+        return greenfunc
+
+    def _calculate_boundary_flux(self) -> np.ndarray:
+        """
+        Compute boundary flux via Green's function convolution: psi_bnd = ∫ G(R,Z; R',Z') Jtor(R',Z') dR'dZ'
+
+        Implemented using tensor contraction.
+
+        If Green's function was precomputed, uses the cached version. Otherwise, computes it on the fly.
+
+        Returns
+        -------
+        np.ndarray
+            Flux at the boundary grid points (ordered as `bndry_indices`)
+        """
+
+        # Implemented using tensor contraction:
+        # Contract:
+        #  greenfunc axis (1,2) with jtor axis (0,1)
+
+        if self.greenfunc is not None:
+            psi_bnd = np.tensordot(self.greenfunc, self.jtor, axes=([1, 2], [0, 1]))
+
+        else:
+
+            # Computation is performed in batches, to limit memory consumption
+            # Batches correspond to contiguous groups of FULL ROWS of the Green's function
+            # (only last dimension is sliced)
+
+            bndry_indices = self.bndry_indices
+            n_bndry_nodes = bndry_indices.shape[0]
+
+            R_1D = self.R[:, 0]
+            Z_1D = self.Z[0, :]
+
+            psi_bnd = np.empty(n_bndry_nodes)
+
+            # calculating psi_bnd in 16 batches reduces total RSS contribution to 0.25*greenfunc.nbytes
+            default_num_batches = 16
+
+            # determine maximum number of rows allowed for a batch
+            max_batch_len = self._max_batch_size // (self.nx * self.ny)
+
+            # determine number of rows in a batch
+            batch_len = n_bndry_nodes // default_num_batches
+            batch_len = min(batch_len, max_batch_len)
+            batch_len = max(batch_len, 2)  # ensure at least two rows are in a batch
+
+            # warn when user-provided is not applied
+            if max_batch_len < 2:
+                warn(
+                    f"Provided max_batch_size {self._max_batch_size} not honored "
+                    "as it violates the minimum allowed number of batch rows."
+                    f"(total rows: {self.bndry_indices.shape[0]}; row size: {self.nx*self.ny}, max rows req: {max_batch_len})"
+                )
+
+            # calculate number of batches (adds one more if there is a remainder)
+            num_batches = (n_bndry_nodes - 1) // batch_len + 1
+
+            # pre-allocate re-usable buffer
+            greenfunc_buff = np.empty((batch_len, self.nx, self.ny))
+
+            for i in range(num_batches):
+
+                start = i * batch_len
+                end = start + batch_len
+                end = min(end, n_bndry_nodes)  # last batch can be smaller
+
+                greenfunc = greenfunc_buff[: end - start]
+
+                # Calculate greenfunc for these boundary nodes. Applies dRdZ factor automatically.
+                Greens(
+                    self.R[np.newaxis, :, :],
+                    self.Z[np.newaxis, :, :],
+                    R_1D[bndry_indices[:, 0]][start:end, np.newaxis, np.newaxis],
+                    Z_1D[bndry_indices[:, 1]][start:end, np.newaxis, np.newaxis],
+                    scale_factor=self.dRdZ,
+                    out=greenfunc,
+                )
+
+                # filter out values at boundary Greens(x,y;x,y), to prevent infinity/NaNs
+                greenfunc[:, bndry_indices[:, 0], bndry_indices[:, 1]] = 0
+
+                # weighted sum over the last two axes
+                psi_bnd[start:end] = np.tensordot(
+                    greenfunc, self.jtor, axes=([1, 2], [0, 1])
+                )
+
+        return psi_bnd
+
+    def __build_masked_boundary_greens(self, source_mask: np.ndarray) -> np.ndarray:
+        """
+
+        NOT SUPPORTED currently. Kept for future development.
+
+        Build the boundary Green matrix for a selected set of source points.
+
+        Singular self-interactions are removed when the selected sources include
+        points on the computational boundary, and the matrix includes the cell
+        area element.
+
+        Parameters
+        ----------
+        source_mask : np.ndarray
+            Boolean mask of shape (nx, ny) selecting the source grid points.
+
+        Returns
+        -------
+        np.ndarray
+            Matrix of shape (n_boundary_points, n_sources) mapping source plasma
+            current density to boundary flux.
+        """
+
+        raise NotImplementedError(
+            "Masked boundary Green's functionalities not currently supported in GSstaticsolver"
         )
 
-        # Remove singular self-interactions when the selected sources include
-        # points on the computational boundary.
-        positions = np.searchsorted(source_indices, boundary_indices)
-        valid = positions < len(source_indices)
-        matches = np.zeros_like(valid)
-        matches[valid] = source_indices[positions[valid]] == boundary_indices[valid]
-        greenfunc[np.flatnonzero(matches), positions[matches]] = 0.0
-        return np.ascontiguousarray(greenfunc * self.dRdZ)
+    def __calculate_masked_boundary_flux_from_jtor(
+        self, jtor: np.ndarray
+    ) -> np.ndarray:
+        """
 
-    def _boundary_flux_from_jtor(self, jtor):
-        """Return boundary flux from plasma current inside the limiter."""
-        return self.greenfunc @ jtor[self.plasma_source_mask]
+        NOT SUPPORTED currently. Kept for future development.
 
-    def freeboundary(self, plasma_psi, tokamak_psi, profiles):
+        Return boundary flux from plasma current inside the limiter.
+
+        Parameters
+        ----------
+        jtor : np.ndarray
+            Toroidal current density on the grid, shape (nx, ny).
+
+        Returns
+        -------
+        np.ndarray
+            Flux at the boundary grid points (ordered as `bndry_indices`).
+        """
+
+        raise NotImplementedError(
+            "Masked boundary Green's functionalities not currently supported in GSstaticsolver"
+        )
+
+    def configureLinearSolver(
+        self, solver_type: str, order: int | None, mg_kwargs: dict | None
+    ) -> GSLUSolver | GSDSTSolver | multigrid.MGJacobi | multigrid.MGDirect:
+        """
+        Creates and assigns the linear solver `self.linear_GS_solver` using the arguments provided.
+
+        Also sets the attribute `self.gs_operator_order`.
+
+        Parameters
+        ----------
+        solver_type: str
+            The type of linear solver to use for the GS equation. Supported options are 'LUsparse',
+            'DST', 'multigrid'.
+        order : int|None
+            Order of differential operators used in calculations.
+            Must be either 2 or 4, or None to use the selected solver's default.
+        mg_kwargs: dict|None
+            dict with kwargs to pass to `freegsnke.multigrid.createMultigridSolver` during multigrid solver
+            initialization. Ignored whenever `solver_type` != 'multigrid'.
+        """
+
+        if solver_type == "LUsparse":
+            if order is None:
+                order = 4
+            self.linear_GS_solver = GSLUSolver(self.R, self.Z, order=order)
+
+        elif solver_type == "DST":
+            if order is None:
+                order = 2
+            self.linear_GS_solver = GSDSTSolver(self.R, self.Z, order=order)
+
+        elif solver_type == "multigrid":
+
+            if order is None:
+                order = 4
+            if mg_kwargs is None:
+                mg_kwargs = {}
+            elif not isinstance(mg_kwargs, dict):
+                raise TypeError("mg_kwargs needs to be of type dict")
+
+            self.linear_GS_solver = createMultigridSolver(
+                self.R,
+                self.Z,
+                order,
+                **mg_kwargs,
+            )
+
+        else:
+            raise ValueError(f"Solver type {solver_type} not recognized")
+
+        self.gs_operator_order = self.linear_GS_solver.order
+
+        return self.linear_GS_solver
+
+    def freeboundary(
+        self, plasma_psi: np.ndarray, tokamak_psi: np.ndarray, profiles: object
+    ) -> None:
         """
         Apply free-boundary Grad–Shafranov boundary conditions and compute
         plasma current source terms.
@@ -273,29 +503,17 @@ class NKGSsolver:
 
         Parameters
         ----------
-        plasma_psi : ndarray
-            Flattened plasma poloidal flux vector.
-            Shape = (nx * ny,).
-
-        tokamak_psi : ndarray
-            Vacuum flux contribution generated by:
-                • Active coils
-                • Passive structures
-
-        profiles : FreeGSNKE profile object
-            Provides plasma current model Jtor(ψ).
-
-        Returns
-        -------
-        None
-            Updates internal solver state:
-
-                self.jtor
-                self.rhs
-                self.psi_boundary
+        plasma_psi : np.ndarray
+            Flattened plasma poloidal flux vector, shape (nx * ny,).
+        tokamak_psi : np.ndarray
+            Flattened vacuum flux contribution generated by the active coils and
+            passive structures, shape (nx * ny,).
+        profiles : object
+            Profiles object providing the plasma current model Jtor(ψ).
 
         Notes
         -----
+        • Updates the internal solver state `jtor`, `rhs` and `psi_boundary`.
         • This method is called before solving the linearised GS equation.
         • Boundary flux is computed using Green's function convolution.
         """
@@ -320,22 +538,19 @@ class NKGSsolver:
         self.rhs = self.rhs_before_jtor * self.jtor
 
         # ------------------------------------------------------------
-        # Compute boundary flux via Green's function convolution
-        #
-        # psi_boundary = ∫ G(R,Z; R',Z') Jtor(R',Z') dR'dZ'
-        #
-        # Implemented as a matrix-vector product over source points inside the
-        # limiter, outside which the plasma current is identically zero.
+        # Calculate boundary flux (flat array)
         # ------------------------------------------------------------
-        self.psi_boundary = np.zeros_like(self.R)
-        psi_bnd = self._boundary_flux_from_jtor(self.jtor)
+        psi_bnd = self._calculate_boundary_flux()
 
         # ------------------------------------------------------------
         # Map flattened Green's solution back to boundary grid
         # ------------------------------------------------------------
+        self.psi_boundary = np.zeros_like(self.R)
+
         # Vertical boundaries
         self.psi_boundary[:, 0] = psi_bnd[: self.nx]
         self.psi_boundary[:, -1] = psi_bnd[self.nx : 2 * self.nx]
+
         # Horizontal boundaries
         self.psi_boundary[0, 1 : self.ny - 1] = psi_bnd[
             2 * self.nx : 2 * self.nx + self.ny - 2
@@ -351,7 +566,9 @@ class NKGSsolver:
         self.rhs[-1, :] = self.psi_boundary[-1, :]
         self.rhs[:, -1] = self.psi_boundary[:, -1]
 
-    def F_function(self, plasma_psi, tokamak_psi, profiles):
+    def F_function(
+        self, plasma_psi: np.ndarray, tokamak_psi: np.ndarray, profiles: object
+    ) -> np.ndarray:
         """
         Compute the nonlinear Grad–Shafranov residual written as a root-finding problem.
 
@@ -374,24 +591,19 @@ class NKGSsolver:
 
         Parameters
         ----------
-        plasma_psi : ndarray
-            Flattened plasma poloidal flux vector.
-            Shape = (nx * ny,).
-
-        tokamak_psi : ndarray
-            Vacuum flux contribution from:
-                • Active coils
-                • Passive conducting structures
-            Same flattened shape as plasma_psi.
-
-        profiles : freegsnke profile object
-            Plasma profile model used to compute toroidal current density:
-                Jtor(ψ).
+        plasma_psi : np.ndarray
+            Flattened plasma poloidal flux vector, shape (nx * ny,).
+        tokamak_psi : np.ndarray
+            Flattened vacuum flux contribution from the active coils and passive
+            conducting structures, same shape as `plasma_psi`.
+        profiles : object
+            Plasma profile model used to compute the toroidal current density
+            Jtor(ψ).
 
         Returns
         -------
-        residual : ndarray
-            Nonlinear GS residual vector.
+        np.ndarray
+            Nonlinear GS residual vector (flattened).
             Root of this function corresponds to GS equilibrium.
 
         Notes
@@ -434,7 +646,7 @@ class NKGSsolver:
 
         return residual
 
-    def port_critical(self, eq, profiles):
+    def port_critical(self, eq: object, profiles: object) -> None:
         """
         Transfer critical equilibrium and topology information from the
         plasma profile solver to the equilibrium object after solving
@@ -455,27 +667,20 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : FreeGSNKE equilibrium object
+        eq : object
             Equilibrium object that will be updated in-place.
-
-        profiles : FreeGSNKE profile object
-            Profile object used during GS solution. Must contain:
-
-                - profiles.xpt : X-point locations (if diverted plasma)
-                - profiles.opt : O-point / magnetic axis data
-                - profiles.psi_bndry : Boundary flux value
-                - profiles.flag_limiter : Limiter configuration flag
-                - profiles.has_relevant_xpoint : Whether an X-point defines a
-                  relevant separatrix in the solution domain
-                - profiles.jtor : Toroidal current density profile
-
-        Returns
-        -------
-        None
-            Updates are performed in-place on the equilibrium object.
+        profiles : object
+            Profile object used during GS solution. Must provide ``xpt`` (X-point
+            locations), ``opt`` (O-point / magnetic axis data), ``psi_bndry``
+            (boundary flux value), ``flag_limiter`` (limiter configuration flag),
+            ``jtor`` (toroidal current density profile), ``copy`` and, optionally,
+            ``has_relevant_xpoint`` (whether an X-point defines a relevant
+            separatrix in the solution domain).
 
         Notes
         -----
+        Updates are performed in-place on the equilibrium object.
+
         This routine ensures consistency between:
             - Plasma topology diagnostics
             - Flux solution storage
@@ -504,7 +709,7 @@ class NKGSsolver:
         except Exception:
             pass
 
-    def relative_norm_residual(self, res, psi):
+    def relative_norm_residual(self, res: np.ndarray, psi: np.ndarray) -> float:
         """
         Compute a relative residual using Euclidean (L2) norm normalisation.
 
@@ -525,10 +730,9 @@ class NKGSsolver:
 
         Parameters
         ----------
-        res : ndarray
+        res : np.ndarray
             Flattened nonlinear Grad–Shafranov residual vector.
-
-        psi : ndarray
+        psi : np.ndarray
             Flattened plasma poloidal flux field.
 
         Returns
@@ -543,7 +747,9 @@ class NKGSsolver:
         """
         return np.linalg.norm(res) / np.linalg.norm(psi)
 
-    def relative_del_residual(self, res, psi):
+    def relative_del_residual(
+        self, res: np.ndarray, psi: np.ndarray
+    ) -> tuple[float, float]:
         """
         Compute a relative residual measure based on the range (max − min)
         of the residual and flux field.
@@ -568,20 +774,17 @@ class NKGSsolver:
 
         Parameters
         ----------
-        res : ndarray
+        res : np.ndarray
             Flattened nonlinear Grad–Shafranov residual vector.
-
-        psi : ndarray
+        psi : np.ndarray
             Flattened plasma poloidal flux field.
 
         Returns
         -------
         rel_residual : float
             Relative residual defined using amplitude range normalisation.
-
         del_psi : float
-            Flux amplitude range:
-                max(ψ) − min(ψ)
+            Flux amplitude range, max(ψ) − min(ψ).
 
         Notes
         -----
@@ -598,23 +801,102 @@ class NKGSsolver:
         del_res = np.amax(res) - np.amin(res)
         return del_res / del_psi, del_psi
 
-    def forward_solve(
+    def _backtrack_valid_update(
         self,
         eq,
         profiles,
-        target_relative_tolerance,
-        max_solving_iterations=100,
-        Picard_handover=0.11,
-        step_size=2.5,
-        scaling_with_n=-1.0,
-        target_relative_unexplained_residual=0.2,
-        max_n_directions=16,
-        max_rel_update_size=0.2,
-        clip=10,
-        force_up_down_symmetric=False,
-        verbose=False,
-        suppress=False,
+        plasma_psi,
+        tokamak_psi,
+        update,
+        *,
+        vary_tokamak=False,
+        require_xpoint=False,
+        max_attempts=32,
     ):
+        """Find a finite, geometrically valid update in a bounded number of trials.
+
+        This preserves the existing 0.75 reduction, without imposing a new
+        residual-decrease criterion. Only expected numerical/geometry failures
+        trigger retries. On failure, restore the accepted flux and derived
+        profile state before raising; never swallow interrupts or programming
+        errors. The returned scale also applies to an inverse current update.
+        """
+        base = tokamak_psi if vary_tokamak else plasma_psi
+        scale = 1.0
+        accepted = False
+        last_error = None
+        was_solved = eq.solved
+        has_core_mask = hasattr(profiles, "diverted_core_mask")
+        accepted_core_mask = profiles.diverted_core_mask if has_core_mask else None
+        try:
+            for _ in range(max_attempts):
+                point = base + scale * update
+                if last_error is not None and np.array_equal(point, base):
+                    break  # further reductions cannot change the field
+                try:
+                    if not np.all(np.isfinite(point)):
+                        raise ValueError("Non-finite trial flux")
+                    value = self.F_function(
+                        plasma_psi if vary_tokamak else point,
+                        point if vary_tokamak else tokamak_psi,
+                        profiles,
+                    )
+                    if not np.all(np.isfinite(value)):
+                        raise ValueError("Non-finite GS residual")
+                    if require_xpoint and not len(profiles.xpt):
+                        raise ValueError("No X-point retained by trial update")
+                    accepted = True
+                    return point, value, scale
+                except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                    last_error = exc
+                    if has_core_mask:
+                        profiles.diverted_core_mask = accepted_core_mask
+                    scale *= 0.75
+            raise RuntimeError(
+                f"GS update failed after at most {max_attempts} trials: "
+                "no valid representable step; accepted equilibrium restored."
+            ) from last_error
+        finally:
+            if not accepted:
+                if has_core_mask:
+                    profiles.diverted_core_mask = accepted_core_mask
+                eq.set_plasma_psi(plasma_psi.reshape(self.nx, self.ny))
+                try:
+                    self.F_function(plasma_psi, tokamak_psi, profiles)
+                    self.port_critical(eq, profiles)
+                except Exception:
+                    logger.warning(
+                        "Failed to restore derived GS state after aborted update.",
+                        exc_info=True,
+                    )
+                finally:
+                    eq.solved = was_solved
+
+    def _finalize_forward(self, eq, profiles, plasma_psi):
+        """Synchronise the retained field, full residual and derived state."""
+        residual = self.F_function(plasma_psi, self.tokamak_psi, profiles)
+        self.relative_change = self.relative_del_residual(residual, plasma_psi)[0]
+        eq.set_plasma_psi(plasma_psi.reshape(self.nx, self.ny))
+        self.port_critical(eq=eq, profiles=profiles)
+        return self.relative_change
+
+    def forward_solve(
+        self,
+        eq: object,
+        profiles: object,
+        target_relative_tolerance: float,
+        max_solving_iterations: int = 100,
+        Picard_handover: float = 0.11,
+        step_size: float = 2.5,
+        scaling_with_n: float = -1.0,
+        target_relative_unexplained_residual: float = 0.2,
+        max_n_directions: int = 16,
+        max_rel_update_size: float = 0.2,
+        clip: float = 10,
+        force_up_down_symmetric: bool = False,
+        verbose: bool = False,
+        suppress: bool = False,
+    ) -> None:
         """
         Solve the forward static Grad–Shafranov (GS) equilibrium problem.
 
@@ -641,14 +923,12 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : FreeGSNKE equilibrium object
-            Provides:
-                - metal currents (via eq.tokamak)
-                - initial guess eq.plasma_psi
-                - Green's functions eq._vgreen
-
-        profiles : FreeGSNKE profile object
-            Defines plasma current model Jtor(ψ).
+        eq : object
+            Equilibrium object providing the metal currents (via ``eq.tokamak``),
+            the initial guess ``eq.plasma_psi`` and the Green's functions
+            ``eq._vgreen``. Updated in-place.
+        profiles : object
+            Profiles object defining the plasma current model Jtor(ψ).
 
         target_relative_tolerance : float
             Iterations stop when the relative nonlinear residual
@@ -692,18 +972,15 @@ class NKGSsolver:
         suppress : bool
             Suppresses all print output.
 
-        Returns
-        -------
-        None
-
-        Side Effects
-        ------------
-        • Updates eq.plasma_psi
-        • Updates profiles via Jtor(...)
-        • Updates internal convergence diagnostics
-
         Notes
         -----
+        Updates ``eq.plasma_psi``, the profiles (via ``Jtor``) and the internal
+        convergence diagnostics.
+
+        Geometry backtracking uses at most 32 trials per update. If no valid
+        step is found, the accepted equilibrium is restored and a RuntimeError
+        is raised. The final residual is evaluated on the returned field.
+
         This solver includes:
             • Adaptive initialisation
             • Residual-based step control
@@ -771,7 +1048,8 @@ class NKGSsolver:
             control_trial_psi = True
 
         # store initial toroidal current profile
-        self.jtor_at_start = profiles.jtor.copy()
+        jtor = getattr(profiles, "jtor", None)
+        self.jtor_at_start = None if jtor is None else np.copy(jtor)
 
         # ------------------------------------------------------------
         # Initial convergence diagnostics
@@ -789,10 +1067,11 @@ class NKGSsolver:
         # initial Krylov search direction = residual
         starting_direction = np.copy(res0)
 
+        log_level = logging.INFO if verbose else logging.DEBUG
         log.append(f"Initial relative error = {rel_change:.2e}")
-        if verbose:
+        if logger.isEnabledFor(log_level):
             for x in log:
-                print(x)
+                logger.log(log_level, "%s", x)
 
         self.initial_rel_residual = 1.0 * rel_change
 
@@ -871,28 +1150,18 @@ class NKGSsolver:
             # Attempt update
             # If critical points disappear, shrink step
             # --------------------------------------------------------
-            new_residual_flag = True
-            while new_residual_flag:
-                try:
-                    # check update does not cause the disappearance of the Opoint
-                    n_trial_plasma_psi = trial_plasma_psi + update
-                    new_res0 = self.F_function(
-                        n_trial_plasma_psi, self.tokamak_psi, profiles
-                    )
-                    new_norm_rel_change = self.relative_norm_residual(
-                        new_res0, n_trial_plasma_psi
-                    )
-                    new_rel_change, new_del_psi = self.relative_del_residual(
-                        new_res0, n_trial_plasma_psi
-                    )
-
-                    new_residual_flag = False
-
-                except Exception:
-                    log.append(
-                        "Update resizing triggered due to failure to find a critical points."
-                    )
-                    update *= 0.75
+            n_trial_plasma_psi, new_res0, scale = self._backtrack_valid_update(
+                eq, profiles, trial_plasma_psi, self.tokamak_psi, update
+            )
+            update = update * scale
+            if scale < 1.0:
+                log.append("Update resized to retain valid critical points.")
+            new_norm_rel_change = self.relative_norm_residual(
+                new_res0, n_trial_plasma_psi
+            )
+            new_rel_change, new_del_psi = self.relative_del_residual(
+                new_res0, n_trial_plasma_psi
+            )
 
             # --------------------------------------------------------
             # Accept or reject update
@@ -941,18 +1210,13 @@ class NKGSsolver:
             else:
                 reduce_by = self.relative_change / new_rel_change
                 log.append("Increase in residual, update reduction triggered.")
-                # log.append(reduce_by)
-                new_residual_flag = True
-                while new_residual_flag:
-                    try:
-                        n_trial_plasma_psi = trial_plasma_psi + update * reduce_by
-                        res0 = self.F_function(
-                            n_trial_plasma_psi, self.tokamak_psi, profiles
-                        )
-                        new_residual_flag = False
-                    except Exception:
-                        log.append("reduction!")
-                        reduce_by *= 0.75
+                n_trial_plasma_psi, res0, _ = self._backtrack_valid_update(
+                    eq,
+                    profiles,
+                    trial_plasma_psi,
+                    self.tokamak_psi,
+                    update * reduce_by,
+                )
 
                 starting_direction = np.copy(res0)
                 trial_plasma_psi = n_trial_plasma_psi.copy()
@@ -969,9 +1233,9 @@ class NKGSsolver:
             log.append(f"...relative error =  {rel_change:.2e}")
             log.append("-----")
 
-            if verbose:
+            if logger.isEnabledFor(log_level):
                 for x in log:
-                    print(x)
+                    logger.log(log_level, "%s", x)
 
             log = []
 
@@ -983,28 +1247,35 @@ class NKGSsolver:
         if self.best_relative_change < rel_change:
             self.relative_change = 1.0 * self.best_relative_change
             trial_plasma_psi = np.copy(self.best_psi)
-            profiles.Jtor(
-                self.R,
-                self.Z,
-                (self.tokamak_psi + trial_plasma_psi).reshape(self.nx, self.ny),
-            )
-        eq.plasma_psi = trial_plasma_psi.reshape(self.nx, self.ny).copy()
-        self.port_critical(eq=eq, profiles=profiles)
+        rel_change = self._finalize_forward(eq, profiles, trial_plasma_psi)
 
         # ------------------------------------------------------------
         # Print output to user
         # ------------------------------------------------------------
-        if not suppress:
-            if rel_change > target_relative_tolerance:
-                print(
-                    f"Forward static solve DID NOT CONVERGE. Tolerance {rel_change:.2e} (vs. requested {target_relative_tolerance:.2e}) reached in {int(iterations)}/{int(max_solving_iterations)} iterations."
-                )
-            else:
-                print(
-                    f"Forward static solve SUCCESS. Tolerance {rel_change:.2e} (vs. requested {target_relative_tolerance:.2e}) reached in {int(iterations)}/{int(max_solving_iterations)} iterations."
-                )
+        if rel_change > target_relative_tolerance:
+            summary_level = logging.DEBUG if suppress else logging.WARNING
+            logger.log(
+                summary_level,
+                "Forward static solve DID NOT CONVERGE. Tolerance %.2e (vs. requested %.2e) reached in %d/%d iterations.",
+                rel_change,
+                target_relative_tolerance,
+                int(iterations),
+                int(max_solving_iterations),
+            )
+        else:
+            summary_level = logging.DEBUG if suppress else logging.INFO
+            logger.log(
+                summary_level,
+                "Forward static solve SUCCESS. Tolerance %.2e (vs. requested %.2e) reached in %d/%d iterations.",
+                rel_change,
+                target_relative_tolerance,
+                int(iterations),
+                int(max_solving_iterations),
+            )
 
-    def get_rel_delta_psit(self, delta_current, profiles, vgreen):
+    def get_rel_delta_psit(
+        self, delta_current: np.ndarray, profiles: object, vgreen: np.ndarray
+    ) -> float:
         """
         Estimate the relative core-region flux perturbation induced by a
         requested coil current change.
@@ -1040,15 +1311,13 @@ class NKGSsolver:
 
         Parameters
         ----------
-        delta_current : ndarray
+        delta_current : np.ndarray
             One-dimensional array of requested coil current changes.
             Shape (n_coils,).
-
-        profiles : freegsnke profile object
-            Provides the plasma core mask via
-            `profiles.diverted_core_mask`, if available.
-
-        vgreen : ndarray
+        profiles : object
+            Profiles object providing the plasma core mask via
+            ``profiles.diverted_core_mask``, if available.
+        vgreen : np.ndarray
             Array of coil Green's functions.
             Shape (n_coils, Nx, Ny), where each slice
             `vgreen[i]` corresponds to the flux response
@@ -1130,7 +1399,9 @@ class NKGSsolver:
 
         return rel_delta_psit
 
-    def get_rel_delta_psi(self, new_psi, previous_psi, profiles):
+    def get_rel_delta_psi(
+        self, new_psi: np.ndarray, previous_psi: np.ndarray, profiles: object
+    ) -> float:
         """
         Compute the relative change between two flux states in the plasma core.
 
@@ -1158,17 +1429,15 @@ class NKGSsolver:
 
         Parameters
         ----------
-        new_psi : ndarray
+        new_psi : np.ndarray
             Flattened array of the updated poloidal flux values.
-
-        previous_psi : ndarray
+        previous_psi : np.ndarray
             Flattened array of the previous poloidal flux values.
             Must be the same shape as `new_psi`.
-
-        profiles : freegsnke profile object
-            Used to obtain the plasma core mask:
-                - profiles.diverted_core_mask if available
-                - otherwise the entire computational domain is used.
+        profiles : object
+            Profiles object used to obtain the plasma core mask
+            (``profiles.diverted_core_mask`` if available, otherwise the entire
+            computational domain is used).
 
         Returns
         -------
@@ -1228,15 +1497,15 @@ class NKGSsolver:
 
     def optimize_currents(
         self,
-        eq,
-        profiles,
-        constrain,
-        target_relative_tolerance,
-        relative_psit_size=1e-3,
-        l2_reg=1e-12,
-        verbose=False,
-        force_up_down_symmetric=False,
-    ):
+        eq: object,
+        profiles: object,
+        constrain: Inverse_optimizer,
+        target_relative_tolerance: float,
+        relative_psit_size: float = 1e-3,
+        l2_reg: float | np.ndarray = 1e-12,
+        verbose: bool = False,
+        force_up_down_symmetric: bool = False,
+    ) -> tuple[np.ndarray, float]:
         """
         Compute coil current updates using the full (plasma-aware) Jacobian.
 
@@ -1276,54 +1545,49 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : freegsnke equilibrium object
-            Contains:
-                - Current coil currents
-                - Current plasma_psi
-            Modified only through auxiliary copies inside this routine.
-
-        profiles : freegsnke profile object
-            Provides plasma properties required to solve
-            the forward Grad–Shafranov problem.
-
-        constrain : freegsnke inverse_optimizer object
-            Defines:
-                - Control coils
-                - Constraint residual vector b
-                - Loss function
-                - Optional current or flux limits
-
+        eq : object
+            Equilibrium object containing the current coil currents and
+            ``plasma_psi``. Perturbed solves use auxiliary copies, but the baseline
+            forward solve updates ``eq`` in-place.
+        profiles : object
+            Profiles object providing the plasma properties required to solve the
+            forward Grad–Shafranov problem.
+        constrain : Inverse_optimizer
+            Defines the control coils, the constraint residual vector b, the loss
+            function and any optional current or flux limits.
         target_relative_tolerance : float
             Forward GS tolerance used when recomputing equilibria
             for each Jacobian column.
-
-        relative_psit_size : float, optional (default=1e-3)
+        relative_psit_size : float, optional
             Target relative change in tokamak flux used to scale the
             finite-difference perturbations δI. A zero component in the
             preliminary current step is replaced by a response-based fallback.
             Ensures perturbations are neither too small (noise-dominated)
             nor too large (nonlinear).
 
-        l2_reg : float or 1D array, optional (default=1e-12)
-            Tikhonov regularisation factor.
-            If scalar: isotropic regularisation.
-            If array: per-coil regularisation weights.
-
+        l2_reg : float or np.ndarray, optional
+            Tikhonov regularisation factor. If a float, isotropic regularisation;
+            if an array, per-coil regularisation weights.
         verbose : bool, optional
             If True, prints progress during Jacobian construction.
-
-        force_up_down_symmetric : bool, optional (default=False)
+        force_up_down_symmetric : bool, optional
             If True, enforce up-down symmetry in the baseline and perturbed
             forward solves used to construct the full Jacobian.
 
         Returns
         -------
-        Newton_delta_current : ndarray
+        Newton_delta_current : np.ndarray
             Optimal Newton update for control coil currents.
-
         loss : float
             Norm of the constraint residual after applying the
             computed Newton step (predicted reduction).
+
+        Raises
+        ------
+        ValueError
+            If `relative_psit_size` is not finite and positive, or if the
+            preliminary current step, its flux response or the response of any
+            control coil is non-finite (or zero for a coil with no preliminary step).
 
         Notes
         -----
@@ -1411,11 +1675,14 @@ class NKGSsolver:
         # ============================================================
         # Build Jacobian via finite differences
         # ============================================================
+        log_level = logging.INFO if verbose else logging.DEBUG
         for i in range(constrain.n_control_coils):
-            if verbose:
-                print(
-                    f" - calculating derivatives for coil {i + 1}/{constrain.n_control_coils}"
-                )
+            logger.log(
+                log_level,
+                " - calculating derivatives for coil %d/%d",
+                i + 1,
+                constrain.n_control_coils,
+            )
 
             # construct perturbation affecting only coil i
             currents = np.copy(self.dummy_current)
@@ -1477,32 +1744,32 @@ class NKGSsolver:
 
     def inverse_solve(
         self,
-        eq,
-        profiles,
-        constrain,
-        target_relative_tolerance,
-        target_relative_psit_update=1e-3,
-        max_solving_iterations=100,
-        max_iter_per_update=5,
-        Picard_handover=0.15,
-        step_size=2.5,
-        scaling_with_n=-1.0,
-        target_relative_unexplained_residual=0.3,
-        max_n_directions=16,
-        clip=10,
-        max_rel_update_size=0.15,
-        threshold_val=0.18,
-        l2_reg=1e-9,
-        forward_tolerance_increase=100,
-        max_rel_psit=0.02,
-        damping_factor=0.995,
-        use_full_Jacobian=True,
-        full_jacobian_handover=[1e-5, 7e-3],
-        l2_reg_fj=1e-8,
-        force_up_down_symmetric=False,
-        verbose=False,
-        suppress=False,
-    ):
+        eq: object,
+        profiles: object,
+        constrain: Inverse_optimizer,
+        target_relative_tolerance: float,
+        target_relative_psit_update: float = 1e-3,
+        max_solving_iterations: int = 100,
+        max_iter_per_update: int = 5,
+        Picard_handover: float = 0.15,
+        step_size: float = 2.5,
+        scaling_with_n: float = -1.0,
+        target_relative_unexplained_residual: float = 0.3,
+        max_n_directions: int = 16,
+        clip: float = 10,
+        max_rel_update_size: float = 0.15,
+        threshold_val: float = 0.18,
+        l2_reg: float | np.ndarray = 1e-9,
+        forward_tolerance_increase: float = 100,
+        max_rel_psit: float = 0.02,
+        damping_factor: float = 0.995,
+        use_full_Jacobian: bool = True,
+        full_jacobian_handover: list[float] = [1e-5, 7e-3],
+        l2_reg_fj: float = 1e-8,
+        force_up_down_symmetric: bool = False,
+        verbose: bool = False,
+        suppress: bool = False,
+    ) -> None:
         """Inverse solver for static free-boundary Grad–Shafranov equilibria.
 
         This routine solves a coupled inverse problem:
@@ -1538,24 +1805,17 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : FreeGSNKE equilibrium object
-            Contains the tokamak geometry and coil system.
-            - eq.tokamak holds coil currents.
-            - eq.plasma_psi holds the plasma poloidal flux.
-            This object is updated in-place.
-
-        profiles : FreeGSNKE profile object
-            Specifies the desired plasma profiles, including:
-                - Total plasma current
-                - Pressure profile p(psi)
-                - F(psi) profile
-            These define the toroidal current density Jtor(psi).
-
-        constrain : freegsnke inverse_optimizer object
-            Defines:
-                - Which coils are controllable
-                - The magnetic constraints to be satisfied
-                - The loss function measuring constraint violation
+        eq : object
+            Equilibrium object containing the tokamak geometry and coil system:
+            ``eq.tokamak`` holds the coil currents and ``eq.plasma_psi`` holds the
+            plasma poloidal flux. This object is updated in-place.
+        profiles : object
+            Profiles object specifying the desired plasma profiles (total plasma
+            current, pressure p(psi) and F(psi)), which define the toroidal
+            current density Jtor(psi).
+        constrain : Inverse_optimizer
+            Defines which coils are controllable, the magnetic constraints to be
+            satisfied and the loss function measuring constraint violation.
 
         target_relative_tolerance : float
             Target relative tolerance for the GS residual.
@@ -1605,7 +1865,7 @@ class NKGSsolver:
             Threshold relative GS residual below which the solver
             switches to more conservative update logic.
 
-        l2_reg : float or 1D numpy array, optional (default=1e-9)
+        l2_reg : float or np.ndarray, optional (default=1e-9)
             L2 regularisation factor applied when using the Green’s
             function Jacobian (simplified current optimisation).
             If array, must match number of control coils.
@@ -1647,17 +1907,17 @@ class NKGSsolver:
         suppress : bool, optional (default=False)
             If True, suppresses all output (overrides verbose).
 
-
-        Returns
-        -------
-        None
-            The solution is written in-place into:
-                eq.plasma_psi
-                eq.tokamak coil currents
-
+        Raises
+        ------
+        RuntimeError
+            If the GS residual cannot be computed for the initial plasma_psi and
+            coil currents, or if geometry backtracking fails to find a valid
+            step within 32 trials (after restoring the accepted equilibrium).
 
         Notes
         -----
+        • The solution is written in-place into ``eq.plasma_psi`` and the
+          ``eq.tokamak`` coil currents.
         • The method is a nonlinear block-iterative inverse solver.
         • Early iterations use a frozen-plasma approximation
           for robustness and efficiency.
@@ -1674,9 +1934,8 @@ class NKGSsolver:
         if force_up_down_symmetric:
             eq.plasma_psi = 0.5 * (eq.plasma_psi + eq.plasma_psi[:, ::-1])
 
-        if verbose:
-            print("-----")
-            print("Inverse static solve starting...")
+        log_level = logging.INFO if verbose else logging.DEBUG
+        logger.log(log_level, "Inverse static solve starting...")
 
         # iteration counters and damping initialisation
         iterations = 0
@@ -1712,10 +1971,10 @@ class NKGSsolver:
                 plasma_psi=eq.plasma_psi.reshape(-1),
                 profiles=profiles,
             )
-            if verbose:
-                print(
-                    "Successfully computed GS residual using initial plasma_psi and tokamak_psi guesses."
-                )
+            logger.log(
+                log_level,
+                "Successfully computed GS residual using initial plasma_psi and tokamak_psi guesses.",
+            )
             rel_change_full, del_psi = self.relative_del_residual(
                 GS_residual, eq.plasma_psi
             )
@@ -1728,9 +1987,7 @@ class NKGSsolver:
                 "FAILED to compute GS residual. Try modifying initial guess for plasma_psi or change some coil currents."
             ) from e
 
-        if verbose:
-            print(f"Initial relative error = {rel_change_full:.2e}")
-            print("-----")
+        logger.log(log_level, "Initial relative error = %.2e", rel_change_full)
 
         # ============================================================
         # Main inverse iteration loop
@@ -1739,8 +1996,7 @@ class NKGSsolver:
             (rel_change_full > target_relative_tolerance)
             + (previous_rel_delta_psit > target_relative_psit_update)
         ) * (iterations < max_solving_iterations):
-            if verbose:
-                print("Iteration: " + str(iterations))
+            logger.log(log_level, "Iteration: %d", iterations)
 
             # --------------------------------------------------------
             # Parameter selection depending on proximity to solution
@@ -1786,10 +2042,10 @@ class NKGSsolver:
                 * (rel_change_full < full_jacobian_handover[0])
                 * (previous_rel_delta_psit < full_jacobian_handover[1])
             ):
-                if verbose:
-                    print(
-                        "Using full Jacobian (of constraints wrt coil currents) to optimsise currents."
-                    )
+                logger.log(
+                    log_level,
+                    "Using full Jacobian (of constraints wrt coil currents) to optimise currents.",
+                )
 
                 # use complete Jacobian: psi_plasma changes with the coil currents
                 delta_current, loss = self.optimize_currents(
@@ -1804,10 +2060,10 @@ class NKGSsolver:
                 )
             # use Green's functions (plasma frozen approximation)
             else:
-                if verbose:
-                    print(
-                        "Using simplified Green's Jacobian (of constraints wrt coil currents) to optimise the currents."
-                    )
+                logger.log(
+                    log_level,
+                    "Using simplified Green's Jacobian (of constraints wrt coil currents) to optimise the currents.",
+                )
                 # use Greens as Jacobian: i.e. psi_plasma is assumed fixed
                 delta_current, loss = constrain.optimize_currents(
                     eq=eq,
@@ -1846,27 +2102,23 @@ class NKGSsolver:
                     axis=0,
                 ).reshape(-1)
 
-                resize = True
-                while resize:
-                    try:
-                        GS_residual = self.F_function(
-                            tokamak_psi=self.tokamak_psi.reshape(-1)
-                            + delta_tokamak_psi,
-                            plasma_psi=eq.plasma_psi.reshape(-1),
-                            profiles=profiles,
-                        )
-                        if len(profiles.xpt):
-                            # The update is approved:
-                            resize = False
-                    except Exception:
-                        pass
-
-                    if resize:
-                        if verbose:
-                            print("Resizing of the control current update triggered!")
-                        delta_current *= 0.75
-                        delta_tokamak_psi *= 0.75
-                        previous_rel_delta_psit *= 0.75
+                _, GS_residual, scale = self._backtrack_valid_update(
+                    eq,
+                    profiles,
+                    eq.plasma_psi.reshape(-1),
+                    self.tokamak_psi.reshape(-1),
+                    delta_tokamak_psi,
+                    vary_tokamak=True,
+                    require_xpoint=True,
+                )
+                if scale < 1.0:
+                    logger.log(
+                        log_level,
+                        "Resizing of the control current update triggered!",
+                    )
+                delta_current *= scale
+                delta_tokamak_psi *= scale
+                previous_rel_delta_psit *= scale
 
             self.rel_psit_updates.append(previous_rel_delta_psit)
 
@@ -1875,13 +2127,17 @@ class NKGSsolver:
             # --------------------------------------------------------
             full_currents_vec += constrain.rebuild_full_current_vec(delta_current)
             eq.tokamak.set_all_coil_currents(full_currents_vec)
-            if verbose:
-                print(
-                    f"Change in coil currents (being controlled): {[f'{val:.2e}' for val in delta_current]}"
+            if logger.isEnabledFor(log_level):
+                logger.log(
+                    log_level,
+                    "Change in coil currents (being controlled): %s",
+                    [f"{val:.2e}" for val in delta_current],
                 )
-                print(f"Constraint losses = {loss:.2e}")
-                print(
-                    f"Relative update of tokamak psi (in plasma core): {previous_rel_delta_psit:.2e}"
+                logger.log(log_level, "Constraint losses = %.2e", loss)
+                logger.log(
+                    log_level,
+                    "Relative update of tokamak psi (in plasma core): %.2e",
+                    previous_rel_delta_psit,
                 )
 
             # --------------------------------------------------------
@@ -1899,8 +2155,9 @@ class NKGSsolver:
             # --------------------------------------------------------
             # Forward GS solve with updated currents
             # --------------------------------------------------------
-            if verbose:
-                print(f"Handing off to forward solve (with updated currents).")
+            logger.log(
+                log_level, "Handing off to forward solve (with updated currents)."
+            )
 
             self.forward_solve(
                 eq,
@@ -1923,9 +2180,7 @@ class NKGSsolver:
             rel_change_full = 1.0 * self.relative_change
             iterations += 1
 
-            if verbose:
-                print(f"Relative error =  {rel_change_full:.2e}")
-                print("-----")
+            logger.log(log_level, "Relative error =  %.2e", rel_change_full)
 
             # update equilibrium proximity flag
             if rel_change_full < threshold_val:
@@ -1936,43 +2191,54 @@ class NKGSsolver:
         # ============================================================
         # Final reporting
         # ============================================================
-        if not suppress:
-            if rel_change_full > target_relative_tolerance:
-                print(
-                    f"Inverse static solve DID NOT CONVERGE. Tolerance {rel_change_full:.2e} (vs. requested {target_relative_tolerance}) reached in {int(iterations)}/{int(max_solving_iterations)} iterations."
-                )
-            else:
-                print(
-                    f"Inverse static solve SUCCESS. Tolerance {rel_change_full:.2e} (vs. requested {target_relative_tolerance}) reached in {int(iterations)}/{int(max_solving_iterations)} iterations."
-                )
+        if rel_change_full > target_relative_tolerance:
+            summary_level = logging.DEBUG if suppress else logging.WARNING
+            logger.log(
+                summary_level,
+                "Inverse static solve DID NOT CONVERGE. Tolerance %.2e (vs. requested %s) reached in %d/%d iterations.",
+                rel_change_full,
+                target_relative_tolerance,
+                int(iterations),
+                int(max_solving_iterations),
+            )
+        else:
+            summary_level = logging.DEBUG if suppress else logging.INFO
+            logger.log(
+                summary_level,
+                "Inverse static solve SUCCESS. Tolerance %.2e (vs. requested %s) reached in %d/%d iterations.",
+                rel_change_full,
+                target_relative_tolerance,
+                int(iterations),
+                int(max_solving_iterations),
+            )
 
     def solve(
         self,
-        eq,
-        profiles,
-        constrain=None,
-        target_relative_tolerance=1e-5,
-        target_relative_psit_update=1e-3,
-        max_solving_iterations=100,
-        max_iter_per_update=5,
-        Picard_handover=0.1,
-        step_size=2.5,
-        scaling_with_n=-1.0,
-        target_relative_unexplained_residual=0.3,
-        max_n_directions=16,
-        clip=10,
-        max_rel_update_size=0.15,
-        l2_reg=1e-9,
-        forward_tolerance_increase=100,
-        max_rel_psit=0.01,
-        damping_factor=0.98,
-        use_full_Jacobian=True,
-        full_jacobian_handover=[1e-5, 7e-3],
-        l2_reg_fj=1e-8,
-        force_up_down_symmetric=False,
-        verbose=False,
-        suppress=False,
-    ):
+        eq: object,
+        profiles: object,
+        constrain: Inverse_optimizer | None = None,
+        target_relative_tolerance: float = 1e-5,
+        target_relative_psit_update: float = 1e-3,
+        max_solving_iterations: int = 100,
+        max_iter_per_update: int = 5,
+        Picard_handover: float = 0.1,
+        step_size: float = 2.5,
+        scaling_with_n: float = -1.0,
+        target_relative_unexplained_residual: float = 0.3,
+        max_n_directions: int = 16,
+        clip: float = 10,
+        max_rel_update_size: float = 0.15,
+        l2_reg: float | np.ndarray = 1e-9,
+        forward_tolerance_increase: float = 100,
+        max_rel_psit: float = 0.01,
+        damping_factor: float = 0.98,
+        use_full_Jacobian: bool = True,
+        full_jacobian_handover: list[float] = [1e-5, 7e-3],
+        l2_reg_fj: float = 1e-8,
+        force_up_down_symmetric: bool = False,
+        verbose: bool = False,
+        suppress: bool = False,
+    ) -> None:
         """
         Unified entry point for solving Grad–Shafranov problems
         (forward or inverse).
@@ -2033,25 +2299,17 @@ class NKGSsolver:
 
         Parameters
         ----------
-        eq : FreeGSNKE equilibrium object
-            Contains:
-                - Tokamak geometry and coils
-                - Current coil currents
-                - Current plasma flux (initial guess)
+        eq : object
+            Equilibrium object containing the tokamak geometry and coils, the
+            current coil currents and the current plasma flux (initial guess).
             Modified in-place.
-
-        profiles : FreeGSNKE profile object
-            Defines plasma profiles used to compute toroidal current density:
-                - Pressure profile p(ψ)
-                - F(ψ) profile
-                - Total plasma current
-
-        constrain : freegsnke inverse_optimizer object or None, optional
-            If None:
-                Forward equilibrium solve is performed.
-            If provided:
-                Specifies control coils and magnetic constraints
-                for inverse optimisation.
+        profiles : object
+            Profiles object defining the plasma profiles (pressure p(ψ), F(ψ) and
+            total plasma current) used to compute the toroidal current density.
+        constrain : Inverse_optimizer or None, optional
+            If None, a forward equilibrium solve is performed. If provided, it
+            specifies the control coils and magnetic constraints for inverse
+            optimisation.
 
         target_relative_tolerance : float, optional (default=1e-5)
             Target relative GS residual tolerance for forward solves.
@@ -2099,7 +2357,7 @@ class NKGSsolver:
             Maximum allowed relative change in plasma_psi per forward iteration.
             Updates exceeding this are rescaled.
 
-        l2_reg : float or 1D ndarray, optional (default=1e-9)
+        l2_reg : float or np.ndarray, optional (default=1e-9)
             (Inverse mode only)
             Tikhonov regularisation applied when using
             Green’s-function Jacobians for coil optimisation.
@@ -2142,17 +2400,10 @@ class NKGSsolver:
         suppress : bool, optional (default=False)
             If True, suppresses all printed output.
 
-
-        Returns
-        -------
-        None
-            The solution is written in-place into:
-                eq.plasma_psi
-                eq.tokamak coil currents (inverse mode only)
-
-
         Notes
         -----
+        • The solution is written in-place into ``eq.plasma_psi`` (and, in
+          inverse mode only, the ``eq.tokamak`` coil currents).
         • This is the recommended high-level API for solving equilibria.
         • Forward mode solves a nonlinear free-boundary PDE.
         • Inverse mode solves a nonlinear PDE-constrained least-squares problem.

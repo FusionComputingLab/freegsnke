@@ -1,12 +1,64 @@
+# Temporary and scratch files
 tmp
 *.tmp
+freegsnke/GSstaticsolver_pre*
+
+# Python bytecode, build, and packaging
+__pycache__
 *.pyc
+*.pyo
+*.pyd
+.Python
+build/
 /dist/
 /*.egg-info
-.ipynb_checkpoints
-__pycache__
+*.egg
+.eggs/
+wheels/
+uv.lock
+
+# Testing, coverage, and linters
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*credentials*
+secrets.*
+.secrets/
+
+# OS, editors, and Jupyter
 .DS_Store
 .vscode
+.idea/
+*.swp
+*.swo
+*~
+.ipynb_checkpoints
+.virtual_documents/
+examples/.virtual_documents/*
+.netlify
+
+# Example scratch outputs and local notebooks
 examples/test*
 examples/*.py
 examples/*.geqdsk
@@ -31,6 +83,10 @@ examples/static_*
 examples/VC*
 examples/*_.ipynb
 examples/displacements*
+examples/example_nonlinear_evolution_diverted_*
+examples/control_pickles/*
+
+# Generated or local machine configuration files
 machine_configs/_*
 machine_configs/*/resistance_*.pickle
 machine_configs/*/resistance.pickle
@@ -42,18 +98,33 @@ machine_configs/MAST-U/MAST-U_limiter.pickle
 machine_configs/MAST-U/MAST-U_magnetic_probes.pickle
 machine_configs/MAST-U/MAST-U_passive_coils.pickle
 machine_configs/MAST-U/MAST-U_wall.pickle
-examples/example_nonlinear_evolution_diverted_*
+
+# Control loop test files
+freegsnke/control_loop/control_test_files/*
+
+# Sphinx documentation build outputs
 docs/_build
 docs/api
 docs/notebooks
 docs/_images
 docs/machine_configs
-freegsnke/GSstaticsolver_pre*
-build/
-examples/.virtual_documents/*
-.virtual_documents/
-.netlify
-examples/control_pickles/*
-freegsnke/control_loop/control_test_files/*
+
+# Local Beads state
+.beads/
+.beads.gate.lock
+
+# Local AI-agent instructions and configuration
 .github/copilot-instructions.md
 AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.codex/
+.claude/
+.cursor/
+.cursorrules
+.aider*
+.continue/
+.roo/
+.windsurf/

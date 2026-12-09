@@ -1,9 +1,14 @@
 """
-Functions that build tokamak objects in FreeGSNKE (from file or otherwise). 
+Functions that build tokamak objects in FreeGSNKE (from file or otherwise).
 
 Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
 
 This file is part of FreeGSNKE.
+
+FreeGSNKE is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
 FreeGSNKE is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -14,21 +19,27 @@ FreeGSNKE is free software: you can redistribute it and/or modify
 it under the terms of the GNU Lesser General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
-  
+
 You should have received a copy of the GNU Lesser General Public License
-along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.
+along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import pickle
+import warnings
+from collections.abc import Sequence
 from copy import deepcopy
+from typing import Any
 
 import numpy as np
-from freegs4e.coil import Coil
-from freegs4e.machine import Circuit, Wall
-from freegs4e.multi_coil import MultiCoil
+from shapely.geometry import Polygon, box
 
+from .coil import Coil
 from .copying import copy_into
+from .machine import Circuit, Wall
 from .machine_config import (
     append_tokamak_R_and_M_entries,
     build_tokamak_R_and_M,
@@ -37,25 +48,466 @@ from .machine_config import (
 )
 from .machine_update import Machine
 from .magnetic_probes import Probes
+from .multi_coil import MultiCoil
 from .passive_structure import PassiveStructure
 from .refine_passive import generate_refinement
 
+logger = logging.getLogger(__name__)
 
-def tokamak(
-    active_coils_data=None,
-    passive_coils_data=None,
-    limiter_data=None,
-    wall_data=None,
-    magnetic_probe_data=None,
-    active_coils_path=None,
-    passive_coils_path=None,
-    limiter_path=None,
-    wall_path=None,
-    magnetic_probe_path=None,
-    refine_mode="G",
+_OVERLAP_AREA_TOLERANCE = 1e-6
+
+
+def _element_polygons(element, label, *, active=False):
+    """Convert one active or passive machine-description entry to polygons."""
+    r_values = np.asarray(element["R"], dtype=float).reshape(-1)
+    z_values = np.asarray(element["Z"], dtype=float).reshape(-1)
+    if r_values.size != z_values.size:
+        raise ValueError(f"Element '{label}' must have matching R and Z values.")
+    if not np.isfinite(r_values).all() or not np.isfinite(z_values).all():
+        raise ValueError(f"Element '{label}' coordinates must be finite.")
+
+    # Match build_passives: multiple passive coordinates are polygon vertices,
+    # even when dimensions are also present. Active coordinates are windings.
+    if active or r_values.size == 1:
+        if "dR" not in element or "dZ" not in element:
+            raise ValueError(f"Element '{label}' must define both dR and dZ.")
+        if r_values.size == 0:
+            raise ValueError(f"Element '{label}' has no windings.")
+        dR = np.asarray(element["dR"], dtype=float).item()
+        dZ = np.asarray(element["dZ"], dtype=float).item()
+        if not np.isfinite([dR, dZ]).all() or dR <= 0 or dZ <= 0:
+            raise ValueError(
+                f"Element '{label}' dimensions 'dR' and 'dZ' "
+                "must be finite and positive."
+            )
+        shapes = [
+            box(r - dR / 2, z - dZ / 2, r + dR / 2, z + dZ / 2)
+            for r, z in zip(r_values, z_values)
+        ]
+        return shapes
+
+    if r_values.size < 3:
+        raise ValueError(
+            f"Passive polygon '{label}' must have at least three vertices."
+        )
+    polygon = Polygon(list(zip(r_values, z_values)))
+    if not polygon.is_valid or polygon.area <= 0:
+        raise ValueError(f"Invalid passive-structure polygon '{label}'.")
+    return [polygon]
+
+
+def _active_element_shapes(active_data):
+    """Yield (label, polygon) pairs for active entries, including sub-coils."""
+    for name, coil_data in active_data.items():
+        if "R" in coil_data or "Z" in coil_data:
+            coils = [(name, coil_data)]
+        else:
+            coils = [
+                (f"{name}.{subname}", subcoil_data)
+                for subname, subcoil_data in coil_data.items()
+            ]
+
+        for coil_name, element in coils:
+            shapes = _element_polygons(element, coil_name, active=True)
+            for index, shape in enumerate(shapes):
+                label = coil_name if len(shapes) == 1 else f"{coil_name}[{index}]"
+                yield label, shape
+
+
+def _passive_element_shapes(passive_data):
+    """Yield (label, polygon) pairs for passive entries."""
+    for index, element in enumerate(passive_data):
+        label = element.get("name", f"passive_{index}")
+        for shape in _element_polygons(element, label):
+            yield label, shape
+
+
+def _overlap_details(first, second, area_tolerance=_OVERLAP_AREA_TOLERANCE):
+    """Return ``(area_m2, r_center, z_center)`` if polygons overlap, else None."""
+    intersection = first.intersection(second)
+    area = intersection.area
+    if area <= area_tolerance:
+        return None
+    centroid = intersection.centroid
+    return area, centroid.x, centroid.y
+
+
+def _polygons_overlap(first, second, area_tolerance=_OVERLAP_AREA_TOLERANCE):
+    """Return whether two polygons overlap by more than the area tolerance."""
+    return _overlap_details(first, second, area_tolerance) is not None
+
+
+def _validate_area_tolerance(area_tolerance):
+    """
+    Convert an overlap area tolerance to a finite, non-negative float.
+
+    Parameters
+    ----------
+    area_tolerance : float
+        Maximum intersection area, in square metres, ignored when checking
+        overlaps. Must be convertible to a scalar float.
+
+    Returns
+    -------
+    float
+        Validated area tolerance.
+
+    Raises
+    ------
+    TypeError
+        If ``area_tolerance`` cannot be converted to a scalar float.
+    ValueError
+        If conversion fails, or the tolerance is negative or non-finite.
+    """
+    area_tolerance = float(area_tolerance)
+    if not np.isfinite(area_tolerance) or area_tolerance < 0:
+        raise ValueError("area_tolerance must be finite and non-negative.")
+    return area_tolerance
+
+
+def _collect_overlapping_element_details(
+    active_data, passive_data, area_tolerance=_OVERLAP_AREA_TOLERANCE
+):
+    """Collect ``(first, second, r, z, area_m2)`` for all overlapping pairs."""
+    area_tolerance = _validate_area_tolerance(area_tolerance)
+    active_elements = list(_active_element_shapes(active_data))
+    passive_elements = list(_passive_element_shapes(passive_data))
+
+    overlaps = []
+    for index, (first_name, first_shape) in enumerate(active_elements):
+        for second_name, second_shape in active_elements[index + 1 :]:
+            details = _overlap_details(first_shape, second_shape, area_tolerance)
+            if details is not None:
+                area, r_pos, z_pos = details
+                overlaps.append((first_name, second_name, r_pos, z_pos, area))
+
+    for index, (first_name, first_shape) in enumerate(passive_elements):
+        for second_name, second_shape in passive_elements[index + 1 :]:
+            details = _overlap_details(first_shape, second_shape, area_tolerance)
+            if details is not None:
+                area, r_pos, z_pos = details
+                overlaps.append((first_name, second_name, r_pos, z_pos, area))
+
+    for active_name, active_shape in active_elements:
+        for passive_name, passive_shape in passive_elements:
+            details = _overlap_details(active_shape, passive_shape, area_tolerance)
+            if details is not None:
+                area, r_pos, z_pos = details
+                overlaps.append((active_name, passive_name, r_pos, z_pos, area))
+
+    return overlaps
+
+
+def check_for_overlapping_elements(
+    active_data, passive_data, area_tolerance=_OVERLAP_AREA_TOLERANCE
 ):
     """
-    Load the standarised input data required to build the tokamak machine.
+    Find overlapping pairs among active and passive machine elements.
+
+    Parameters
+    ----------
+    active_data : dict
+        Active-coil descriptions keyed by coil or circuit name. Each value is
+        either a winding entry with centre coordinates ``R`` and ``Z`` and
+        rectangular dimensions ``dR`` and ``dZ``, or a dictionary of such
+        entries keyed by sub-coil name. Coordinates and dimensions are in metres.
+    passive_data : list of dict
+        Passive-structure descriptions. Single-point entries use rectangles
+        centred at ``R`` and ``Z``, sized by ``dR`` and ``dZ``. Multiple points
+        define polygon vertices, regardless of dimension metadata. Coordinates
+        and dimensions are in metres. Optional ``name`` values identify structures;
+        unnamed entries use ``passive_{index}`` with a zero-based index.
+    area_tolerance : float, optional
+        Maximum intersection area, in square metres, ignored when checking
+        overlaps. Must be finite and non-negative. Defaults to ``1e-6``.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Labels for each overlapping pair. Multi-winding active entries include
+        a zero-based winding index in their label; sub-coils use
+        ``circuit.subcoil`` labels. Active-active pairs come first, followed by
+        passive-passive and active-passive pairs. Empty if no overlaps exist.
+
+    Raises
+    ------
+    KeyError
+        If a geometry entry is missing required coordinate keys.
+    TypeError
+        If coordinates, dimensions, or the tolerance cannot be converted to
+        the required numeric types.
+    ValueError
+        If the tolerance is invalid, numeric conversion fails, or geometry is
+        invalid, including mismatched or non-finite coordinates, missing or
+        non-positive dimensions, or an invalid polygon.
+
+    Notes
+    -----
+    Checks all pairs, including windings and sub-coils within active circuits.
+    Only intersection areas strictly greater than ``area_tolerance`` count as
+    overlaps; touching edges are allowed. Overlaps are returned, not raised as
+    exceptions.
+    """
+    overlaps = _collect_overlapping_element_details(
+        active_data, passive_data, area_tolerance
+    )
+    return [(first, second) for first, second, *_ in overlaps]
+
+
+def _format_overlap_entry(entry):
+    """Format one overlap tuple as a human-readable line."""
+    if len(entry) == 2:
+        first, second = entry
+        return f"  - {first} and {second}"
+    first, second, r_pos, z_pos, area_m2 = entry
+    r_pos = 0.0 if abs(r_pos) < 5e-4 else r_pos
+    z_pos = 0.0 if abs(z_pos) < 5e-4 else z_pos
+    return (
+        f"  - {first} and {second} "
+        f"(R={r_pos:.3f} m, Z={z_pos:.3f} m, area={area_m2 * 1e4:.4g} cm^2)"
+    )
+
+
+def _report_overlaps(overlaps, strict_overlap_check):
+    """Warn about overlaps, or reject them when strict checking is requested."""
+    if not overlaps:
+        return
+    overlap_lines = "\n".join(_format_overlap_entry(entry) for entry in overlaps)
+    message = f"Overlapping coil elements detected:\n{overlap_lines}"
+    if strict_overlap_check:
+        raise ValueError(message)
+    warnings.warn(message, UserWarning, stacklevel=2)
+
+
+def _validate_incremental_element(
+    tokamak, name, element, *, active, replace=False, strict_overlap_check=False
+):
+    """
+    Validate the geometry of one proposed machine addition or replacement.
+
+    Parameters
+    ----------
+    tokamak : Machine
+        Existing machine. Geometry to check against is read from its cached
+        ``_machine_description_data``. Missing active or passive descriptions
+        are treated as empty.
+    name : str
+        Resolved label of the proposed coil, circuit, or passive structure.
+    element : dict
+        Proposed machine-description entry. For an active element, supply a
+        winding entry with ``R``, ``Z``, ``dR``, and ``dZ``, or a dictionary of
+        such entries keyed by sub-coil name. For a passive element, supply
+        rectangle coordinates and dimensions or polygon ``R``/``Z`` vertices.
+        Coordinates and dimensions are in metres.
+    active : bool
+        Whether the proposed element is an active coil or circuit. This is a
+        keyword-only argument.
+    replace : bool, optional
+        If True, exclude the existing element with ``name`` from the relevant
+        active or passive descriptions before checking the candidate. Defaults
+        to False. This is a keyword-only argument.
+    strict_overlap_check : bool, optional
+        If True, raise for overlaps; otherwise warn and allow the edit.
+
+    Returns
+    -------
+    None
+        Returns normally if the proposed geometry passes validation.
+
+    Raises
+    ------
+    KeyError
+        If a geometry entry is missing required coordinate keys.
+    TypeError
+        If coordinates or dimensions cannot be converted to numeric values.
+    ValueError
+        If geometry is invalid, numeric conversion fails, or overlaps are found
+        with ``strict_overlap_check=True``.
+
+    Notes
+    -----
+    The machine and supplied descriptions are not modified. Active candidates
+    are checked for internal overlaps as well as overlaps with existing elements.
+    Each candidate entry is then checked against the remaining cached machine
+    geometry. Touching edges and intersection areas up to ``1e-6`` square
+    metres are allowed. This helper does not validate label existence or
+    uniqueness.
+    """
+    description = getattr(tokamak, "_machine_description_data", None) or {}
+    active_data = dict(description.get("active_coils", {}) or {})
+    # Preserve default labels when filtering unnamed passive structures.
+    passive_data = [
+        dict(entry, name=entry.get("name", f"passive_{index}"))
+        for index, entry in enumerate(description.get("passive_coils", []) or [])
+    ]
+    if replace:
+        if active:
+            active_data.pop(name, None)
+        else:
+            passive_data = [entry for entry in passive_data if entry["name"] != name]
+
+    if active:
+        # Checks only the active internal windings/sub-coils overlaps.
+        overlaps = _collect_overlapping_element_details({name: element}, [])
+        if "R" in element or "Z" in element:
+            candidates = [(name, element)]
+        else:
+            candidates = [
+                (f"{name}.{subname}", subelement)
+                for subname, subelement in element.items()
+            ]
+    else:
+        overlaps = []
+        candidates = [(name, element)]
+
+    for label, candidate in candidates:
+        overlaps.extend(
+            _collect_single_element_overlap_details(
+                dict(candidate, name=label), active_data, passive_data, active=active
+            )
+        )
+    _report_overlaps(overlaps, strict_overlap_check)
+
+
+def _collect_single_element_overlap_details(
+    element,
+    active_data,
+    passive_data,
+    exclude_name=None,
+    area_tolerance=_OVERLAP_AREA_TOLERANCE,
+    *,
+    active=False,
+):
+    """Collect ``(candidate, existing, r, z, area_m2)`` for overlapping pairs."""
+    area_tolerance = _validate_area_tolerance(area_tolerance)
+    candidate_name = element.get("name", "candidate")
+    candidate_shapes = _element_polygons(element, candidate_name, active=active)
+    existing_shapes = [
+        *(
+            (name, shape)
+            for name, shape in _active_element_shapes(active_data)
+            if exclude_name is None
+            or (
+                name != exclude_name
+                and not name.startswith(f"{exclude_name}.")
+                and not name.startswith(f"{exclude_name}[")
+            )
+        ),
+        *(
+            (name, shape)
+            for name, shape in _passive_element_shapes(passive_data)
+            if name != exclude_name
+        ),
+    ]
+
+    overlaps = []
+    for candidate_index, candidate_shape in enumerate(candidate_shapes):
+        candidate_label = (
+            candidate_name
+            if len(candidate_shapes) == 1
+            else f"{candidate_name}[{candidate_index}]"
+        )
+        for existing_name, existing_shape in existing_shapes:
+            details = _overlap_details(candidate_shape, existing_shape, area_tolerance)
+            if details is not None:
+                area, r_pos, z_pos = details
+                overlaps.append((candidate_label, existing_name, r_pos, z_pos, area))
+    return overlaps
+
+
+def check_for_overlapping_single_element(
+    element,
+    active_data,
+    passive_data,
+    exclude_name=None,
+    area_tolerance=_OVERLAP_AREA_TOLERANCE,
+    *,
+    active=False,
+):
+    """
+    Find overlaps between one candidate entry and existing machine elements.
+
+    Parameters
+    ----------
+    element : dict
+        Candidate winding or passive-structure entry. Passive entries with
+        multiple coordinates define a polygon, regardless of dimension metadata.
+        Single-point passives and active windings use centred rectangles.
+        Coordinates and dimensions are in metres. The optional ``name`` defaults to
+        ``"candidate"``. A dictionary of sub-coils is not accepted.
+    active_data : dict
+        Existing active-coil descriptions keyed by coil or circuit name, in
+        the format accepted by :func:`check_for_overlapping_elements`.
+    passive_data : list of dict
+        Existing passive-structure descriptions, in the format accepted by
+        :func:`check_for_overlapping_elements`.
+    exclude_name : str, optional
+        Existing label to ignore when validating a replacement. Active labels
+        matching this name or starting with ``exclude_name + "."`` or
+        ``exclude_name + "["`` are excluded, including sub-coils and windings.
+        Passive labels are excluded only on an exact match. Defaults to None.
+    area_tolerance : float, optional
+        Maximum intersection area, in square metres, ignored when checking
+        overlaps. Must be finite and non-negative. Defaults to ``1e-6``.
+    active : bool, optional
+        Set True for an active winding entry, whose coordinates are winding
+        centres rather than polygon vertices. Defaults to False (passive).
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Pairs of ``(candidate_label, existing_label)`` for each overlapping
+        winding or passive structure. Candidate labels include a zero-based
+        winding index when there are multiple rectangles. Empty if no overlaps
+        exist.
+
+    Raises
+    ------
+    KeyError
+        If a geometry entry is missing required coordinate keys.
+    TypeError
+        If coordinates, dimensions, or the tolerance cannot be converted to
+        the required numeric types.
+    ValueError
+        If the tolerance is invalid, numeric conversion fails, or geometry is
+        invalid, including mismatched or non-finite coordinates, missing or
+        non-positive dimensions, or an invalid polygon.
+
+    Notes
+    -----
+    Checks only candidate-versus-existing pairs. It does not check for internal
+    overlaps within the candidate or between existing elements. Only intersection
+    areas strictly greater than ``area_tolerance`` count as overlaps; touching
+    edges are allowed. Overlaps are returned, not raised as exceptions.
+    """
+    overlaps = _collect_single_element_overlap_details(
+        element,
+        active_data,
+        passive_data,
+        exclude_name=exclude_name,
+        area_tolerance=area_tolerance,
+        active=active,
+    )
+    return [(first, second) for first, second, *_ in overlaps]
+
+
+def tokamak(
+    active_coils_data: dict | None = None,
+    passive_coils_data: list | None = None,
+    limiter_data: list | None = None,
+    wall_data: list | None = None,
+    magnetic_probe_data: dict | None = None,
+    active_coils_path: str | None = None,
+    passive_coils_path: str | None = None,
+    limiter_path: str | None = None,
+    wall_path: str | None = None,
+    magnetic_probe_path: str | None = None,
+    refine_mode: str = "G",
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
+    """
+    Build a tokamak machine from the standardised input data.
 
     These dictionaries/lists/arrays can either be provided directly or loaded from pickle files.
 
@@ -66,12 +518,12 @@ def tokamak(
     ----------
     active_coils_data : dict, optional
         Dictionary containing the active coil data.
-    passive_coils_data : dict, optional
-        Dictionary containing the passive structure data.
-    limiter_data : dict, optional
-        Dictionary containing the limiter data.
-    wall_data : dict, optional
-        Dictionary containing the wall data.
+    passive_coils_data : list, optional
+        List containing the passive structure data.
+    limiter_data : list, optional
+        List of limiter boundary points (dicts with "R" and "Z").
+    wall_data : list, optional
+        List of wall boundary points (dicts with "R" and "Z").
     magnetic_probe_data : dict, optional
         Dictionary containing the magnetic probes data.
     active_coils_path : str, optional
@@ -87,11 +539,14 @@ def tokamak(
     refine_mode : str, optional
         Choose the refinement mode for extended passive structures (input as polygons), by default
         'G' for 'grid' (use 'LH' for alternative mode using a Latin Hypercube implementation).
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
-    tokamak : class
-        Returns an object containing the tokamak machine decsription.
+    Machine
+        Object containing the tokamak machine description.
     """
 
     components = build_tokamak_components(
@@ -106,7 +561,10 @@ def tokamak(
         wall_path=wall_path,
         magnetic_probe_path=magnetic_probe_path,
         refine_mode=refine_mode,
+        strict_overlap_check=strict_overlap_check,
+        _defer_overlap_warning=True,
     )
+    deferred_overlaps = components.pop("_overlapping_elements", [])
 
     # build the tokamak
     tokamak = Machine(
@@ -116,24 +574,28 @@ def tokamak(
     )
     apply_tokamak_components(tokamak, components, rebuild_R_and_M=False)
 
-    print("Tokamak built.")
+    logger.info("Tokamak built.")
+    _report_overlaps(deferred_overlaps, strict_overlap_check=False)
 
     return tokamak
 
 
 def build_tokamak_components(
-    active_coils_data=None,
-    passive_coils_data=None,
-    limiter_data=None,
-    wall_data=None,
-    magnetic_probe_data=None,
-    active_coils_path=None,
-    passive_coils_path=None,
-    limiter_path=None,
-    wall_path=None,
-    magnetic_probe_path=None,
-    refine_mode="G",
-):
+    active_coils_data: dict | None = None,
+    passive_coils_data: list | None = None,
+    limiter_data: list | None = None,
+    wall_data: list | None = None,
+    magnetic_probe_data: dict | None = None,
+    active_coils_path: str | None = None,
+    passive_coils_path: str | None = None,
+    limiter_path: str | None = None,
+    wall_path: str | None = None,
+    magnetic_probe_path: str | None = None,
+    refine_mode: str = "G",
+    *,
+    strict_overlap_check: bool = False,
+    _defer_overlap_warning: bool = False,
+) -> dict:
     """
     Build the reusable pieces of a FreeGSNKE machine description.
 
@@ -169,11 +631,14 @@ def build_tokamak_components(
         Path to a pickle file containing magnetic probe descriptions.
     refine_mode : str, optional
         Refinement mode for extended passive structures. Defaults to ``"G"``.
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
     dict
-        Dictionary containing FreeGS4E coil circuits, wall and limiter objects,
+        Dictionary containing FreeGSNKE coil circuits, wall and limiter objects,
         FreeGSNKE coil metadata, coil counts, and the probe object needed to
         initialise or update a :class:`freegsnke.machine_update.Machine`.
     """
@@ -189,6 +654,16 @@ def build_tokamak_components(
         limiter_path=limiter_path,
         wall_path=wall_path,
     )
+
+    overlapping_elements = _collect_overlapping_element_details(
+        active_data=active_coils,
+        passive_data=passive_coils,
+    )
+    if strict_overlap_check or not _defer_overlap_warning:
+        _report_overlaps(overlapping_elements, strict_overlap_check)
+        deferred_overlaps = []
+    else:
+        deferred_overlaps = overlapping_elements
 
     # build the actives into their circuits
     coil_circuits = build_actives(active_coils=active_coils)
@@ -241,12 +716,16 @@ def build_tokamak_components(
             "wall": deepcopy(wall),
             "magnetic_probes": deepcopy(magnetic_probe_data),
         },
+        "_overlapping_elements": deferred_overlaps,
     }
 
 
 def apply_tokamak_components(
-    tokamak, components, preserve_currents=True, rebuild_R_and_M=True
-):
+    tokamak: Machine,
+    components: dict,
+    preserve_currents: bool = True,
+    rebuild_R_and_M: bool = True,
+) -> Machine:
     """
     Apply a built machine description to an existing tokamak object.
 
@@ -264,7 +743,7 @@ def apply_tokamak_components(
 
     Returns
     -------
-    tokamak : Machine
+    Machine
         The same object, updated in place.
 
     Notes
@@ -327,7 +806,9 @@ def apply_tokamak_components(
     return tokamak
 
 
-def build_active_coil_component(coil_name, active_coil_data):
+def build_active_coil_component(
+    coil_name: str, active_coil_data: dict
+) -> tuple[tuple[str, object], dict]:
     """
     Build one active coil/circuit and its FreeGSNKE metadata.
 
@@ -375,7 +856,14 @@ def build_active_coil_component(coil_name, active_coil_data):
     return (built_label, built_coil), coils_dict[coil_name]
 
 
-def update_active_coil(tokamak, coil_name, active_coil_data, preserve_current=True):
+def update_active_coil(
+    tokamak: Machine,
+    coil_name: str,
+    active_coil_data: dict,
+    preserve_current: bool = True,
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
     """
     Update one active coil/circuit on an existing tokamak object.
 
@@ -395,6 +883,9 @@ def update_active_coil(tokamak, coil_name, active_coil_data, preserve_current=Tr
     preserve_current : bool, optional
         If True, the old current on ``coil_name`` is copied onto the replacement
         coil/circuit. Defaults to True.
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
@@ -404,7 +895,8 @@ def update_active_coil(tokamak, coil_name, active_coil_data, preserve_current=Tr
     Raises
     ------
     ValueError
-        If ``coil_name`` is not an existing active coil/circuit label.
+        If ``coil_name`` is not an existing active coil/circuit label, or the
+        replacement geometry overlaps another element in strict mode.
 
     Notes
     -----
@@ -435,6 +927,15 @@ def update_active_coil(tokamak, coil_name, active_coil_data, preserve_current=Tr
         tokamak._last_machine_update_topology_changed = False
         build_tokamak_R_and_M(tokamak, changed_coils=[])
         return tokamak
+
+    _validate_incremental_element(
+        tokamak,
+        coil_name,
+        active_coil_data,
+        active=True,
+        replace=True,
+        strict_overlap_check=strict_overlap_check,
+    )
 
     old_current = tokamak[coil_name].current
     coil_index = tokamak.coil_order[coil_name]
@@ -468,7 +969,9 @@ def update_active_coil(tokamak, coil_name, active_coil_data, preserve_current=Tr
     return tokamak
 
 
-def build_passive_structure_component(name, passive_data, refine_mode="G"):
+def build_passive_structure_component(
+    name: str, passive_data: dict, refine_mode: str = "G"
+) -> tuple[tuple[str, object], dict]:
     """
     Build one passive structure and its FreeGSNKE metadata.
 
@@ -520,7 +1023,7 @@ def build_passive_structure_component(name, passive_data, refine_mode="G"):
     return coil_circuits[0], coils_dict[name]
 
 
-def _index_passive_coils(passive_coils):
+def _index_passive_coils(passive_coils: list[dict]) -> dict[str, tuple[int, dict]]:
     """
     Map passive-structure label to its ``(index, raw entry)`` within a
     passive-coils list, using the same default naming as
@@ -545,8 +1048,14 @@ def _index_passive_coils(passive_coils):
 
 
 def update_passive_structure(
-    tokamak, name, passive_data, preserve_current=True, refine_mode="G"
-):
+    tokamak: Machine,
+    name: str,
+    passive_data: dict,
+    preserve_current: bool = True,
+    refine_mode: str = "G",
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
     """
     Update one passive structure on an existing tokamak object, in place.
 
@@ -572,6 +1081,9 @@ def update_passive_structure(
     refine_mode : str, optional
         Refinement mode for extended (polygonal) passive structures. Defaults
         to ``"G"``.
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
@@ -581,7 +1093,8 @@ def update_passive_structure(
     Raises
     ------
     ValueError
-        If ``name`` is not an existing passive-structure label.
+        If ``name`` is not an existing passive-structure label, or the
+        replacement geometry overlaps another coil element in strict mode.
 
     Notes
     -----
@@ -614,6 +1127,15 @@ def update_passive_structure(
         tokamak._last_machine_update_topology_changed = False
         build_tokamak_R_and_M(tokamak, changed_coils=[])
         return tokamak
+
+    _validate_incremental_element(
+        tokamak,
+        name,
+        passive_data,
+        active=False,
+        replace=True,
+        strict_overlap_check=strict_overlap_check,
+    )
 
     old_current = tokamak[name].current
     coil_index = tokamak.coil_order[name]
@@ -650,7 +1172,14 @@ def update_passive_structure(
     return tokamak
 
 
-def add_passive_structure(tokamak, passive_data, name=None, refine_mode="G"):
+def add_passive_structure(
+    tokamak: Machine,
+    passive_data: dict,
+    name: str | None = None,
+    refine_mode: str = "G",
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
     """
     Add one new passive structure to an existing tokamak object, in place.
 
@@ -671,6 +1200,9 @@ def add_passive_structure(tokamak, passive_data, name=None, refine_mode="G"):
     refine_mode : str, optional
         Refinement mode for extended (polygonal) passive structures. Defaults
         to ``"G"``.
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
@@ -680,7 +1212,8 @@ def add_passive_structure(tokamak, passive_data, name=None, refine_mode="G"):
     Raises
     ------
     ValueError
-        If a coil/passive-structure with the resolved label already exists.
+        If a coil/passive-structure with the resolved label already exists,
+        or the new geometry overlaps another coil element in strict mode.
 
     Notes
     -----
@@ -698,6 +1231,14 @@ def add_passive_structure(tokamak, passive_data, name=None, refine_mode="G"):
 
     if hasattr(tokamak, "coil_order") and name in tokamak.coil_order:
         raise ValueError(f"Tokamak already contains a coil label '{name}'.")
+
+    _validate_incremental_element(
+        tokamak,
+        name,
+        passive_data,
+        active=False,
+        strict_overlap_check=strict_overlap_check,
+    )
 
     built_component, coil_metadata = build_passive_structure_component(
         name, passive_data, refine_mode=refine_mode
@@ -738,7 +1279,7 @@ def add_passive_structure(tokamak, passive_data, name=None, refine_mode="G"):
     return tokamak
 
 
-def remove_passive_structure(tokamak, name):
+def remove_passive_structure(tokamak: Machine, name: str) -> Machine:
     """
     Remove one passive structure from an existing tokamak object, in place.
 
@@ -816,7 +1357,13 @@ def remove_passive_structure(tokamak, name):
     return tokamak
 
 
-def add_active_coil(tokamak, coil_name, active_coil_data):
+def add_active_coil(
+    tokamak: Machine,
+    coil_name: str,
+    active_coil_data: dict,
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
     """
     Add one new active coil/circuit to an existing tokamak object, in place.
 
@@ -835,6 +1382,9 @@ def add_active_coil(tokamak, coil_name, active_coil_data):
     active_coil_data : dict
         Machine-description entry for the new active coil/circuit (same
         format as one entry of the active-coils dictionary).
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
@@ -844,7 +1394,8 @@ def add_active_coil(tokamak, coil_name, active_coil_data):
     Raises
     ------
     ValueError
-        If a coil/passive-structure with the given label already exists.
+        If a coil/passive-structure with the given label already exists,
+        or the new geometry contains overlapping coil elements in strict mode.
 
     Notes
     -----
@@ -859,6 +1410,14 @@ def add_active_coil(tokamak, coil_name, active_coil_data):
 
     if hasattr(tokamak, "coil_order") and coil_name in tokamak.coil_order:
         raise ValueError(f"Tokamak already contains a coil label '{coil_name}'.")
+
+    _validate_incremental_element(
+        tokamak,
+        coil_name,
+        active_coil_data,
+        active=True,
+        strict_overlap_check=strict_overlap_check,
+    )
 
     built_component, coil_metadata = build_active_coil_component(
         coil_name, active_coil_data
@@ -900,7 +1459,7 @@ def add_active_coil(tokamak, coil_name, active_coil_data):
     return tokamak
 
 
-def remove_active_coil(tokamak, coil_name):
+def remove_active_coil(tokamak: Machine, coil_name: str) -> Machine:
     """
     Remove one active coil/circuit from an existing tokamak object, in place.
 
@@ -976,7 +1535,9 @@ def remove_active_coil(tokamak, coil_name):
     return tokamak
 
 
-def _reuse_unchanged_coil_components(tokamak, components, changed_coils):
+def _reuse_unchanged_coil_components(
+    tokamak: Machine, components: dict, changed_coils: list[str]
+) -> None:
     """
     Reuse coil objects and metadata for labels whose input description is unchanged.
 
@@ -998,10 +1559,6 @@ def _reuse_unchanged_coil_components(tokamak, components, changed_coils):
         Labels that should be treated as changed and therefore left untouched
         (i.e. not reused from ``tokamak``).
 
-    Returns
-    -------
-    None
-        ``components`` is modified in place.
     """
 
     changed = set(changed_coils)
@@ -1015,13 +1572,13 @@ def _reuse_unchanged_coil_components(tokamak, components, changed_coils):
 
 
 def _changed_coil_labels(
-    old_coils_dict,
-    old_coils_list,
-    new_coils_dict,
-    new_coils_list,
-    old_machine_description_data,
-    new_machine_description_data,
-):
+    old_coils_dict: dict | None,
+    old_coils_list: list[str] | None,
+    new_coils_dict: dict,
+    new_coils_list: list[str],
+    old_machine_description_data: dict | None,
+    new_machine_description_data: dict,
+) -> tuple[list[str], bool]:
     """
     Determine which coil labels changed between two machine descriptions.
 
@@ -1090,7 +1647,9 @@ def _changed_coil_labels(
     return changed, False
 
 
-def _changed_coil_labels_from_metadata(old_coils_dict, old_coils_list, new_coils_dict):
+def _changed_coil_labels_from_metadata(
+    old_coils_dict: dict, old_coils_list: list[str], new_coils_dict: dict
+) -> list[str]:
     """
     Fallback changed-label detection based on built coil metadata.
 
@@ -1122,7 +1681,7 @@ def _changed_coil_labels_from_metadata(old_coils_dict, old_coils_list, new_coils
     return changed
 
 
-def _machine_description_values_equal(old_value, new_value):
+def _machine_description_values_equal(old_value: object, new_value: object) -> bool:
     """
     Recursively compare machine-description values, including numpy arrays.
 
@@ -1133,9 +1692,9 @@ def _machine_description_values_equal(old_value, new_value):
 
     Parameters
     ----------
-    old_value : any
+    old_value : object
         Value from the existing/old machine description.
-    new_value : any
+    new_value : object
         Value from the newly built machine description.
 
     Returns
@@ -1173,27 +1732,29 @@ def _machine_description_values_equal(old_value, new_value):
 
 
 def update_tokamak(
-    tokamak,
-    active_coils_data=None,
-    passive_coils_data=None,
-    limiter_data=None,
-    wall_data=None,
-    magnetic_probe_data=None,
-    active_coils_path=None,
-    passive_coils_path=None,
-    limiter_path=None,
-    wall_path=None,
-    magnetic_probe_path=None,
-    refine_mode="G",
-    preserve_currents=True,
-):
+    tokamak: Machine,
+    active_coils_data: dict | None = None,
+    passive_coils_data: list | None = None,
+    limiter_data: list | None = None,
+    wall_data: list | None = None,
+    magnetic_probe_data: dict | None = None,
+    active_coils_path: str | None = None,
+    passive_coils_path: str | None = None,
+    limiter_path: str | None = None,
+    wall_path: str | None = None,
+    magnetic_probe_path: str | None = None,
+    refine_mode: str = "G",
+    preserve_currents: bool = True,
+    *,
+    strict_overlap_check: bool = False,
+) -> Machine:
     """
     Update an existing tokamak from direct data dictionaries or pickle paths.
 
     This is the functional equivalent of
     :meth:`freegsnke.machine_update.Machine.set_machine_description`. It accepts
     the same machine-description inputs as :func:`tokamak`, rebuilds the
-    FreeGS4E coil/circuit objects and FreeGSNKE coil metadata, and recalculates
+    coil/circuit objects and coil metadata, and recalculates
     the resistance and inductance matrices on the existing machine object.
 
     Parameters
@@ -1225,6 +1786,9 @@ def update_tokamak(
     preserve_currents : bool, optional
         If True, currents for labels that are present in both the old and new
         machine descriptions are copied onto the updated coil objects.
+    strict_overlap_check : bool, optional
+        If True, reject overlaps with ValueError. By default, warn and
+        continue. Invalid geometry always raises.
 
     Returns
     -------
@@ -1244,42 +1808,49 @@ def update_tokamak(
         wall_path=wall_path,
         magnetic_probe_path=magnetic_probe_path,
         refine_mode=refine_mode,
+        strict_overlap_check=strict_overlap_check,
+        _defer_overlap_warning=True,
     )
+    deferred_overlaps = components.pop("_overlapping_elements", [])
     apply_tokamak_components(
         tokamak,
         components,
         preserve_currents=preserve_currents,
         rebuild_R_and_M=True,
     )
-    print("Tokamak updated.")
+    logger.info("Tokamak updated.")
+    _report_overlaps(deferred_overlaps, strict_overlap_check=False)
     return tokamak
 
 
 def load_data_dicts(
-    active_coils_data=None,
-    passive_coils_data=None,
-    limiter_data=None,
-    wall_data=None,
-    active_coils_path=None,
-    passive_coils_path=None,
-    limiter_path=None,
-    wall_path=None,
-):
+    active_coils_data: dict | None = None,
+    passive_coils_data: list | None = None,
+    limiter_data: list | None = None,
+    wall_data: list | None = None,
+    active_coils_path: str | None = None,
+    passive_coils_path: str | None = None,
+    limiter_path: str | None = None,
+    wall_path: str | None = None,
+) -> tuple[dict, list, list, list]:
     """
-    Load the standarised input data required to build the tokamak machine.
+    Load the standardised input data required to build the tokamak machine.
 
-    These dictionaries/lists/arrays can either be provided directly or loaded from pickle files.
+    These dictionaries/lists can either be provided directly or loaded from
+    pickle files. For each item, at most one of the data and the path may be
+    given. Active coils and the limiter are required; the passives default to
+    an empty list and the wall defaults to the limiter.
 
     Parameters
     ----------
     active_coils_data : dict, optional
         Dictionary containing the active coil data.
-    passive_coils_data : dict, optional
-        Dictionary containing the passive structure data.
-    limiter_data : dict, optional
-        Dictionary containing the limiter data.
-    wall_data : dict, optional
-        Dictionary containing the wall data.
+    passive_coils_data : list, optional
+        List containing the passive structure data.
+    limiter_data : list, optional
+        List of limiter boundary points (dicts with "R" and "Z").
+    wall_data : list, optional
+        List of wall boundary points (dicts with "R" and "Z").
     active_coils_path : str, optional
         Path to the pickle file containing the active coil data.
     passive_coils_path : str, optional
@@ -1293,12 +1864,18 @@ def load_data_dicts(
     -------
     active_coils_data : dict
         Dictionary containing active coil data.
-    passive_coils_data : dict
-        Dictionary containing passive structure data.
-    limiter_data : dict
-        Dictionary containing the limiter data.
-    wall_data : dict
-        Dictionary containing the wall data.
+    passive_coils_data : list
+        List containing passive structure data.
+    limiter_data : list
+        List of limiter boundary points.
+    wall_data : list
+        List of wall boundary points.
+
+    Raises
+    ------
+    ValueError
+        If both the data and the path are given for any item, or if neither
+        is given for the (required) active coils or limiter.
     """
 
     # actives required
@@ -1313,9 +1890,9 @@ def load_data_dicts(
     elif active_coils_path is not None:
         with open(active_coils_path, "rb") as f:
             active_coils_data = pickle.load(f)
-            print("Active coils --> built from pickle file.")
+            logger.info("Active coils --> built from pickle file.")
     else:
-        print("Active coils --> built from user-provided data.")
+        logger.info("Active coils --> built from user-provided data.")
 
     # passives not strictly required
     if passive_coils_data is not None and passive_coils_path is not None:
@@ -1324,13 +1901,13 @@ def load_data_dicts(
         )
     elif passive_coils_data is None and passive_coils_path is None:
         passive_coils_data = []  # default to empty list
-        print("Passive structures --> none provided.")
+        logger.info("Passive structures --> none provided.")
     elif passive_coils_path is not None:
         with open(passive_coils_path, "rb") as f:
             passive_coils_data = pickle.load(f)
-            print("Passive structures --> built from pickle file.")
+            logger.info("Passive structures --> built from pickle file.")
     else:
-        print("Passive structures --> built from user-provided data.")
+        logger.info("Passive structures --> built from user-provided data.")
 
     # limiter required
     if limiter_data is not None and limiter_path is not None:
@@ -1344,9 +1921,9 @@ def load_data_dicts(
     elif limiter_path is not None:
         with open(limiter_path, "rb") as f:
             limiter_data = pickle.load(f)
-            print("Limiter --> built from pickle file.")
+            logger.info("Limiter --> built from pickle file.")
     else:
-        print("Limiter --> built from user-provided data.")
+        logger.info("Limiter --> built from user-provided data.")
 
     # wall not strictly required
     if wall_data is not None and wall_path is not None:
@@ -1355,33 +1932,31 @@ def load_data_dicts(
         )
     elif wall_data is None and wall_path is None:
         wall_data = limiter_data  # default to the limiter
-        print("Wall --> none provided, setting equal to limiter.")
+        logger.info("Wall --> none provided, setting equal to limiter.")
     elif wall_path is not None:
         with open(wall_path, "rb") as f:
             wall_data = pickle.load(f)
-            print("Wall --> built from pickle file.")
+            logger.info("Wall --> built from pickle file.")
     else:
-        print("Wall --> built from user-provided data.")
+        logger.info("Wall --> built from user-provided data.")
 
     return active_coils_data, passive_coils_data, limiter_data, wall_data
 
 
-def build_actives(
-    active_coils,
-):
+def build_actives(active_coils: dict) -> list[tuple[str, Circuit]]:
     """
-    Build the coils (and any circuits) in FreeGSNKE using the MultiCoil and Circuit
-    functionality from FreeGS4E.
+    Build active coils and circuits using the native MultiCoil and Circuit classes.
 
     Parameters
     ----------
-    active_coils : dict, optional
+    active_coils : dict
         Dictionary containing the active coil data.
 
     Returns
     -------
-    coils : list
-        List of coils and circuits to be ingested by FreeGSNKE/FreeGS4E.
+    coils : list of tuple
+        List of ``(name, Circuit)`` pairs to be ingested by FreeGSNKE.
+        Entries that cannot be built are skipped after printing a message.
     """
 
     # store list of all coils built
@@ -1416,8 +1991,10 @@ def build_actives(
                     ),
                 )
             except Exception:
-                print(
-                    f"Could not build the coil {active_coils[name]}, check its format."
+                logger.error(
+                    "Could not build the coil %s, check its format.",
+                    active_coils[name],
+                    exc_info=True,
                 )
 
         # multiple coils linked in a circuit (e.g. an up-down pair of shaping coils)
@@ -1457,45 +2034,49 @@ def build_actives(
                 )
 
             except Exception:
-                print(
-                    f"Could not build the coil {active_coils[name]}, check its format."
+                logger.error(
+                    "Could not build the coil %s, check its format.",
+                    active_coils[name],
+                    exc_info=True,
                 )
 
     return coils
 
 
 def build_passives(
-    passive_coils,
-    coil_circuits,
-    coils_dict,
-    coil_names,
-    refine_mode,
-):
+    passive_coils: list[dict],
+    coil_circuits: list[tuple[str, object]],
+    coils_dict: dict,
+    coil_names: list[str],
+    refine_mode: str,
+) -> tuple[list[tuple[str, object]], dict, list[str]]:
     """
     Build the passive structures in FreeGSNKE using the PassiveStructure function.
 
     Parameters
     ----------
-    passive_coils : dict
-        Dictionary containing data for passive coils.
-    coil_circuits : list
-        List of coil circuit objects.
+    passive_coils : list of dict
+        Passive structure descriptions. Entries with more than one vertex are
+        built as polygons (:class:`PassiveStructure`), otherwise as single
+        filaments (:class:`Coil`).
+    coil_circuits : list of tuple
+        List of ``(name, coil)`` pairs; passives are appended in place.
     coils_dict : dict
-        Dictionary of coil data.
-    coil_names : list
-        List of circuit/coil names and passive structures.
-    refine_mode : str, optional
-        Choose the refinement mode for extended passive structures (input as polygons), by default
-        'G' for 'grid' (use 'LH' for alternative mode using a Latin Hypercube implementation).
+        Dictionary of coil metadata; passive entries are added in place.
+    coil_names : list of str
+        List of circuit/coil names; passive names are appended in place.
+    refine_mode : str
+        Refinement mode for extended passive structures (input as polygons):
+        "G" for grid, "LH" for a Latin Hypercube implementation.
 
     Returns
     -------
-    coil_circuits : list
-        List of coil circuit objects.
+    coil_circuits : list of tuple
+        List of ``(name, coil)`` pairs including the passives.
     coils_dict : dict
-        Dictionary of coil data.
-    coil_names : list
-        List of circuit/coil names and passive structures.
+        Dictionary of coil metadata including the passives.
+    coil_names : list of str
+        List of circuit/coil names including the passives.
     """
 
     # parameters to set the refinement of extended passive structures
@@ -1588,17 +2169,83 @@ def build_passives(
                 coil["dR"] * coil["dZ"]
             )
 
+    for index, data in enumerate(passive_coils):
+        if "_up_down_refinement" in data:
+            source, midplane = data["_up_down_refinement"]
+            name = data.get("name", f"passive_{index}")
+            _symmetrise_passive_refinement(
+                coil_circuits, coils_dict, [(source, name)], midplane
+            )
     return coil_circuits, coils_dict, coil_names
 
 
-def build_active_coil_dict(active_coils):
+def _symmetrise_passive_refinement(
+    coils: list[tuple[str, Any]],
+    coils_dict: dict[str, dict[str, Any]],
+    pairs: Sequence[tuple[str, str]],
+    z_midplane: float = 0.0,
+) -> bool:
+    """Mirror passive samples once so cached and direct fields use one geometry.
+
+    Parameters
+    ----------
+    coils : list of tuple[str, Any]
+        Ordered ``(name, coil_object)`` pairs on the tokamak.
+    coils_dict : dict of str to dict
+        Vectorised coil metadata dictionary on the tokamak.
+    pairs : sequence of tuple[str, str]
+        ``(source_name, target_name)`` passive element pairs (or self-pairs).
+    z_midplane : float, default=0.0
+        Vertical coordinate of the reflection symmetry plane [m].
+
+    Returns
+    -------
+    bool
+        True if any passive filament discretisation was updated in place.
+    """
+    by_name = dict(coils)
+    changed = False
+    for source_name, target_name in pairs:
+        source, target = by_name[source_name], by_name[target_name]
+        if not isinstance(source, PassiveStructure):
+            continue
+        reflected = source.filaments.copy()
+        reflected[:, 1] = 2 * z_midplane - reflected[:, 1]
+        if source is target:
+            order = np.lexsort(source.filaments.T[::-1])
+            reflected_order = np.lexsort(reflected.T[::-1])
+            if np.allclose(
+                source.filaments[order], reflected[reflected_order], rtol=0, atol=1e-12
+            ):
+                continue
+            reflected = np.vstack((source.filaments, reflected))
+        elif np.array_equal(target.filaments, reflected) and target.area == source.area:
+            continue
+        old_area = target.area
+        target.filaments = reflected
+        target.n_refine = len(reflected)
+        target.area = source.area
+        target.R = source.R
+        target.Z = z_midplane if source is target else 2 * z_midplane - source.Z
+        target.greens = {}
+        data = coils_dict[target_name]
+        data["coords"] = reflected.T.copy()
+        data["resistivity_over_area"] *= old_area / target.area
+        data["area"] = target.area
+        data["dR"] = data["dZ"] = (target.area / len(reflected)) ** 0.5
+        data["multiplier"] = np.array([1 / len(reflected)])
+        changed = True
+    return changed
+
+
+def build_active_coil_dict(active_coils: dict) -> dict:
     """
     Create vectorised version of the active coil properties in a dictionary for use
     throughout FreeGSNKE.
 
     Parameters
     ----------
-    active_coils : dict, optional
+    active_coils : dict
         Dictionary containing the active coil data.
 
     Returns
@@ -1634,8 +2281,10 @@ def build_active_coil_dict(active_coils):
                 )
 
             except Exception:
-                print(
-                    f"Could not build the coil {active_coils[name]}, check its format."
+                logger.error(
+                    "Could not build the coil %s, check its format.",
+                    active_coils[name],
+                    exc_info=True,
                 )
 
         # multiple coils linked in a circuit (e.g. an up-down pair of shaping coils)
@@ -1681,14 +2330,16 @@ def build_active_coil_dict(active_coils):
                 ]["resistivity"] / (coils_dict[name]["dR"] * coils_dict[name]["dZ"])
 
             except Exception:
-                print(
-                    f"Could not build the coil {active_coils[name]}, check its format."
+                logger.error(
+                    "Could not build the coil %s, check its format.",
+                    active_coils[name],
+                    exc_info=True,
                 )
 
     return coils_dict
 
 
-def copy_tokamak(tokamak: Machine):
+def copy_tokamak(tokamak: Machine) -> Machine:
     """
     Create a copy of a tokamak Machine object with controlled deep/shallow copying.
 
@@ -1765,8 +2416,3 @@ def copy_tokamak(tokamak: Machine):
     new_tokamak.probes = tokamak.probes
 
     return new_tokamak
-
-
-if __name__ == "__main__":
-    for coil_name in active_coils:
-        print([pol for pol in active_coils[coil_name]])

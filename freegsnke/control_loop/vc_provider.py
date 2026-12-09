@@ -10,18 +10,18 @@ Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and READM
 
 This file is part of FreeGSNKE.
 
-FreeGSNKE is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU Lesser General Public License for more details.
-
 FreeGSNKE is free software: you can redistribute it and/or modify
 it under the terms of the GNU Lesser General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
+FreeGSNKE is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Lesser General Public License for more details.
+
 You should have received a copy of the GNU Lesser General Public License
-along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.
+along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 """
 
 # defers evaluation of "X | None"-style annotations to strings, so this
@@ -30,11 +30,14 @@ along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
 import abc
+import logging
 from typing import Callable, Optional
 
 import numpy as np
 
 from freegsnke.virtual_circuits import VirtualCircuitHandling
+
+logger = logging.getLogger(__name__)
 
 
 class VirtualCircuitProvider(abc.ABC):
@@ -82,10 +85,14 @@ class VirtualCircuitProvider(abc.ABC):
         self.coils_calc = coils_calc
         self.vc_update_rate = vc_update_rate
 
-        if verbose:
-            print(f"New VCs will be computed for {self.targets_ctrl}")
-            print(
-                f"The Jacobian matrix computation and inversion is performed with :\n{self.targets_calc} \n{self.coils_calc}"
+        log_level = logging.INFO if verbose else logging.DEBUG
+        if logger.isEnabledFor(log_level):
+            logger.log(log_level, "New VCs will be computed for %s", self.targets_ctrl)
+            logger.log(
+                log_level,
+                "The Jacobian matrix computation and inversion is performed with :\n%s \n%s",
+                self.targets_calc,
+                self.coils_calc,
             )
 
     @abc.abstractmethod
@@ -271,7 +278,7 @@ class VCGenerator(VirtualCircuitProvider):
 
         else:
             # reorder the target calculator outputs if targets are different order or a subset
-            def array_func(eq):
+            def array_func(eq: object) -> np.ndarray:
                 """
                 Evaluate all requested target quantities for a given equilibrium.
 
@@ -578,13 +585,12 @@ class VCGenerator(VirtualCircuitProvider):
         }
         schedule["coil_order"] = self.coils
 
-        if verbose:
-            print("Calculating VC schedule...")
+        log_level = logging.INFO if verbose else logging.DEBUG
+        logger.log(log_level, "Calculating VC schedule...")
 
         for idx, t in enumerate(times):
 
-            if verbose:
-                print(f"---> time {t}s")
+            logger.log(log_level, "---> time %ss", t)
 
             input_data = self.get_inputs_from_eq(eq_list[idx], profile_list[idx])
 
@@ -603,7 +609,6 @@ class VCGenerator(VirtualCircuitProvider):
             for j, targ in enumerate(self.targets_ctrl):
                 schedule[targ]["vals"][idx, :] = vc_matrix_big[:, j]
 
-        if verbose:
-            print("--- done! ---")
+        logger.log(log_level, "--- done! ---")
 
         return schedule

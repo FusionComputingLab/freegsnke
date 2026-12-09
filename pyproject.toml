@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freegsnke"
-version = "3.1.1"
+version = "4.0.0"
 authors = [
     {name = "The FreeGSNKE Developers"}
 ]
@@ -39,3 +39,14 @@ Homepage = "https://github.com/FusionComputingLab/freegsnke"
 fail-under = 95
 exclude = ["freegsnke/tests"]
 verbose = 2
+
+[tool.pytest.ini_options]
+testpaths = ["freegsnke/tests"]
+
+[tool.coverage.run]
+source = ["freegsnke"]
+omit = ["freegsnke/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

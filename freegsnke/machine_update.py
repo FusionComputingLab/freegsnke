@@ -1,42 +1,53 @@
 """
-Defines the FreeGSNKE machine object, which inherits from the FreeGS4E machine object. 
+Defines a machine with limiter support, extending freegsnke.machine.Machine.
 
 Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
 
 This file is part of FreeGSNKE.
+
+FreeGSNKE is free software: you can redistribute it and/or modify
+it under the terms of the GNU Lesser General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
 FreeGSNKE is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 GNU Lesser General Public License for more details.
 
-FreeGSNKE is free software: you can redistribute it and/or modify
-it under the terms of the GNU Lesser General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-  
 You should have received a copy of the GNU Lesser General Public License
-along with FreeGSNKE.  If not, see <http://www.gnu.org/licenses/>.   
+along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 """
 
-import freegs4e
+from __future__ import annotations
+
+from . import machine
 
 
-class Machine(freegs4e.machine.Machine):
-    """Same as freegs4e.machine.Machine.
-    It can have an additional freegs4e.machine.Wall object which specifies the limiter's properties.
+class Machine(machine.Machine):
+    """
+    Machine with a limiter and in-place machine-description updates.
+
+    Same as freegsnke.machine.Machine, but it can have an additional
+    freegsnke.machine.Wall object which specifies the limiter's properties.
     """
 
-    def __init__(self, coils, wall=None, limiter=None):
-        """Instantiates the Machine, same as freegs4e.machine.Machine.
+    def __init__(
+        self,
+        coils: list[tuple[str, object]],
+        wall: machine.Wall | None = None,
+        limiter: machine.Wall | None = None,
+    ) -> None:
+        """
+        Instantiate the Machine, same as freegsnke.machine.Machine.
 
         Parameters
         ----------
-        coils : FreeGS4E coils[(label, Coil|Circuit|Solenoid]
-            List of coils
-        wall : FreeGS4E machine.Wall object
+        coils : list of (str, object)
+            List of ``(label, coil)`` pairs, where each coil is a Coil or Circuit.
+        wall : freegsnke.machine.Wall, optional
             It is only used to display the wall in plots.
-        limiter : FreeGS4E machine.Wall object
+        limiter : freegsnke.machine.Wall, optional
             This is the limiter. Used to define limiter plasma configurations.
         """
         super().__init__(coils, wall)
@@ -44,19 +55,21 @@ class Machine(freegs4e.machine.Machine):
 
     def set_machine_description(
         self,
-        active_coils_data=None,
-        passive_coils_data=None,
-        limiter_data=None,
-        wall_data=None,
-        magnetic_probe_data=None,
-        active_coils_path=None,
-        passive_coils_path=None,
-        limiter_path=None,
-        wall_path=None,
-        magnetic_probe_path=None,
-        refine_mode="G",
-        preserve_currents=True,
-    ):
+        active_coils_data: dict | None = None,
+        passive_coils_data: list | None = None,
+        limiter_data: list | None = None,
+        wall_data: list | None = None,
+        magnetic_probe_data: dict | None = None,
+        active_coils_path: str | None = None,
+        passive_coils_path: str | None = None,
+        limiter_path: str | None = None,
+        wall_path: str | None = None,
+        magnetic_probe_path: str | None = None,
+        refine_mode: str = "G",
+        preserve_currents: bool = True,
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Machine:
         """
         Update this machine in place from direct data dictionaries or pickle paths.
 
@@ -93,6 +106,9 @@ class Machine(freegs4e.machine.Machine):
         preserve_currents : bool, optional
             If True, currents for labels that are present in both the old and new
             machine descriptions are copied onto the updated coil objects.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -126,9 +142,17 @@ class Machine(freegs4e.machine.Machine):
             magnetic_probe_path=magnetic_probe_path,
             refine_mode=refine_mode,
             preserve_currents=preserve_currents,
+            strict_overlap_check=strict_overlap_check,
         )
 
-    def update_active_coil(self, coil_name, active_coil_data, preserve_current=True):
+    def update_active_coil(
+        self,
+        coil_name: str,
+        active_coil_data: dict,
+        preserve_current: bool = True,
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Machine:
         """
         Update one active coil/circuit in place from direct machine-description data.
 
@@ -143,6 +167,9 @@ class Machine(freegs4e.machine.Machine):
         preserve_current : bool, optional
             If True, the old current on ``coil_name`` is copied onto the
             replacement coil/circuit. Defaults to True.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -167,9 +194,16 @@ class Machine(freegs4e.machine.Machine):
             coil_name=coil_name,
             active_coil_data=active_coil_data,
             preserve_current=preserve_current,
+            strict_overlap_check=strict_overlap_check,
         )
 
-    def add_active_coil(self, coil_name, active_coil_data):
+    def add_active_coil(
+        self,
+        coil_name: str,
+        active_coil_data: dict,
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Machine:
         """
         Add one new active coil/circuit in place from direct machine-description data.
 
@@ -179,6 +213,9 @@ class Machine(freegs4e.machine.Machine):
             Label for the new active coil/circuit.
         active_coil_data : dict
             Machine-description entry for the new active coil/circuit.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -204,9 +241,10 @@ class Machine(freegs4e.machine.Machine):
             self,
             coil_name=coil_name,
             active_coil_data=active_coil_data,
+            strict_overlap_check=strict_overlap_check,
         )
 
-    def remove_active_coil(self, coil_name):
+    def remove_active_coil(self, coil_name: str) -> Machine:
         """
         Remove one active coil/circuit in place.
 
@@ -236,8 +274,14 @@ class Machine(freegs4e.machine.Machine):
         return remove_active_coil(self, coil_name=coil_name)
 
     def update_passive_structure(
-        self, name, passive_data, preserve_current=True, refine_mode="G"
-    ):
+        self,
+        name: str,
+        passive_data: dict,
+        preserve_current: bool = True,
+        refine_mode: str = "G",
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Machine:
         """
         Update one passive structure in place from direct machine-description data.
 
@@ -255,6 +299,9 @@ class Machine(freegs4e.machine.Machine):
         refine_mode : str, optional
             Refinement mode for extended (polygonal) passive structures.
             Defaults to ``"G"``.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -281,9 +328,17 @@ class Machine(freegs4e.machine.Machine):
             passive_data=passive_data,
             preserve_current=preserve_current,
             refine_mode=refine_mode,
+            strict_overlap_check=strict_overlap_check,
         )
 
-    def add_passive_structure(self, passive_data, name=None, refine_mode="G"):
+    def add_passive_structure(
+        self,
+        passive_data: dict,
+        name: str | None = None,
+        refine_mode: str = "G",
+        *,
+        strict_overlap_check: bool = False,
+    ) -> Machine:
         """
         Add one new passive structure in place from direct machine-description data.
 
@@ -298,6 +353,9 @@ class Machine(freegs4e.machine.Machine):
         refine_mode : str, optional
             Refinement mode for extended (polygonal) passive structures.
             Defaults to ``"G"``.
+        strict_overlap_check : bool, optional
+            If True, reject overlaps with ValueError. By default, warn and
+            continue. Invalid geometry always raises.
 
         Returns
         -------
@@ -323,9 +381,10 @@ class Machine(freegs4e.machine.Machine):
             passive_data=passive_data,
             name=name,
             refine_mode=refine_mode,
+            strict_overlap_check=strict_overlap_check,
         )
 
-    def remove_passive_structure(self, name):
+    def remove_passive_structure(self, name: str) -> Machine:
         """
         Remove one passive structure in place.
 

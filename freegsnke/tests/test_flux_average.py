@@ -1,7 +1,7 @@
 """
 Tests of flux-surface averages (``Equilibrium.flux_averaged_function``).
 
-Copyright 2025 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
+Copyright 2026 UKAEA, UKRI-STFC, and The Authors, as per the COPYRIGHT and README files.
 
 This file is part of FreeGSNKE.
 

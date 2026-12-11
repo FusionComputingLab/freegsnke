@@ -78,19 +78,29 @@ def test_flux_average_circular_plasma(mastu_eq):
     assert np.allclose(ones, 1.0, rtol=1e-12)
 
 
-def test_flux_average_matches_psi_from_greens(mastu_eq, monkeypatch):
-    """On a solved diverted equilibrium, grid ``psi()`` matches recomputed ``psiRZ`` averages."""
-    eq = mastu_eq
+def _solve_diverted(eq, *, with_passive_currents=False):
     profiles = ConstrainPaxisIp(
         eq=eq, paxis=8e3, Ip=6e5, fvac=0.5, alpha_m=1.8, alpha_n=1.2
     )
     with open(EXAMPLE_DATA_DIR / "simple_diverted_currents_PaxisIp.pk", "rb") as f:
         for coil, current in pickle.load(f).items():
             eq.tokamak.set_coil_current(coil, current)
+    if with_passive_currents:
+        # Physically plausible vessel eddy currents during a transient/VDE:
+        # an up-down dipole (+/-150 A) plus a -50 A inductive offset gives
+        # +100 A (Z >= 0) and -200 A (Z < 0), totalling -6.9 kA (~1% of Ip).
+        # Every passive element stays well above Coil.psi's 1e-5 A cutoff and
+        # breaks up-down symmetry without driving the plasma onto the limiter.
+        for label, coil in eq.tokamak.coils[eq.tokamak.n_active_coils :]:
+            current = 150.0 * np.copysign(1.0, float(np.mean(coil.Z))) - 50.0
+            eq.tokamak.set_coil_current(label, current)
     GSstaticsolver.NKGSsolver(eq).solve(
         eq=eq, profiles=profiles, constrain=None, target_relative_tolerance=1e-9
     )
+    return profiles
 
+
+def _assert_matches_psi_from_greens(eq, monkeypatch):
     psi_n = np.linspace(0.1, 0.9, 9)
     for f in (lambda R, Z: 1.0 / R**2, lambda R, Z: R * Z**2):
         grid, _ = eq.flux_averaged_function(f, psi_n)
@@ -99,3 +109,21 @@ def test_flux_average_matches_psi_from_greens(mastu_eq, monkeypatch):
             reference, _ = eq.flux_averaged_function(f, psi_n)
         assert np.all(np.isfinite(reference))
         assert np.allclose(grid, reference, rtol=1e-10, atol=0)
+
+
+def test_flux_average_matches_psi_from_greens(mastu_eq, monkeypatch):
+    """On a solved diverted equilibrium, grid ``psi()`` matches recomputed ``psiRZ`` averages."""
+    _solve_diverted(mastu_eq, with_passive_currents=False)
+    _assert_matches_psi_from_greens(mastu_eq, monkeypatch)
+
+
+def test_flux_average_with_passive_currents_matches_psi_from_greens(
+    mastu_eq, monkeypatch
+):
+    """With non-zero passive currents, grid ``psi()`` still matches recomputed ``psiRZ`` averages."""
+    profiles = _solve_diverted(mastu_eq, with_passive_currents=True)
+    assert not profiles.flag_limiter
+    passive_currents = mastu_eq.tokamak.current_vec[mastu_eq.tokamak.n_active_coils :]
+    assert np.all(np.abs(passive_currents) > 1e-5)
+    assert abs(mastu_eq.magneticAxis()[1]) > 1e-2
+    _assert_matches_psi_from_greens(mastu_eq, monkeypatch)

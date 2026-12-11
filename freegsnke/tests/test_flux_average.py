@@ -43,8 +43,7 @@ def mastu_machine():
     )
 
 
-@pytest.mark.parametrize("use_grid_psi", [False, True])
-def test_flux_average_circular_plasma(mastu_machine, use_grid_psi):
+def test_flux_average_circular_plasma(mastu_machine):
     """
     Circular flux surfaces of radius r = a sqrt(psi_N) about (R0, 0), with psi quadratic in r.
 
@@ -60,23 +59,19 @@ def test_flux_average_circular_plasma(mastu_machine, use_grid_psi):
     eq.psi_axis, eq.psi_bndry = 1.0, 0.0
 
     psi_n = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
-    average, used = eq.flux_averaged_function(
-        lambda R, Z: 1.0 / R**2, psi_n, use_grid_psi=use_grid_psi
-    )
+    average, used = eq.flux_averaged_function(lambda R, Z: 1.0 / R**2, psi_n)
 
     assert np.array_equal(used, psi_n)
     exact = 1.0 / (R0 * np.sqrt(R0**2 - a**2 * psi_n))
     assert np.allclose(average, exact, rtol=1e-3)
 
     # a constant averages to itself
-    ones, _ = eq.flux_averaged_function(
-        lambda R, Z: np.ones_like(R), psi_n, use_grid_psi=use_grid_psi
-    )
+    ones, _ = eq.flux_averaged_function(lambda R, Z: np.ones_like(R), psi_n)
     assert np.allclose(ones, 1.0, rtol=1e-12)
 
 
-def test_flux_average_with_grid_psi_matches_the_default(mastu_machine):
-    """On a solved diverted equilibrium, ``use_grid_psi=True`` gives the default's averages."""
+def test_flux_average_matches_psi_from_greens(mastu_machine, monkeypatch):
+    """On a solved diverted equilibrium, grid ``psi()`` matches recomputed ``psiRZ`` averages."""
     eq = equilibrium_update.Equilibrium(
         tokamak=mastu_machine, Rmin=0.1, Rmax=2.0, Zmin=-2.2, Zmax=2.2, nx=65, ny=129
     )
@@ -92,7 +87,9 @@ def test_flux_average_with_grid_psi_matches_the_default(mastu_machine):
 
     psi_n = np.linspace(0.1, 0.9, 9)
     for f in (lambda R, Z: 1.0 / R**2, lambda R, Z: R * Z**2):
-        default, _ = eq.flux_averaged_function(f, psi_n)
-        grid, _ = eq.flux_averaged_function(f, psi_n, use_grid_psi=True)
-        assert np.all(np.isfinite(default))
-        assert np.allclose(grid, default, rtol=1e-10, atol=0)
+        grid, _ = eq.flux_averaged_function(f, psi_n)
+        with monkeypatch.context() as mp:
+            mp.setattr(eq, "psi", lambda: eq.psiRZ(R=eq.R, Z=eq.Z))
+            reference, _ = eq.flux_averaged_function(f, psi_n)
+        assert np.all(np.isfinite(reference))
+        assert np.allclose(grid, reference, rtol=1e-10, atol=0)

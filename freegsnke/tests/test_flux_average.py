@@ -26,7 +26,6 @@ import numpy as np
 import pytest
 
 from freegsnke import GSstaticsolver, build_machine, equilibrium_update
-from freegsnke.build_machine import copy_tokamak
 from freegsnke.jtor_update import ConstrainPaxisIp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -35,21 +34,26 @@ EXAMPLE_DATA_DIR = REPO_ROOT / "examples" / "data"
 
 
 @pytest.fixture(scope="module")
-def _mastu_machine_template():
-    return build_machine.tokamak(
+def base_eq():
+    tokamak = build_machine.tokamak(
         active_coils_path=str(MASTU_CONFIG_DIR / "MAST-U_like_active_coils.pickle"),
         passive_coils_path=str(MASTU_CONFIG_DIR / "MAST-U_like_passive_coils.pickle"),
         limiter_path=str(MASTU_CONFIG_DIR / "MAST-U_like_limiter.pickle"),
         wall_path=str(MASTU_CONFIG_DIR / "MAST-U_like_wall.pickle"),
     )
+    eq = equilibrium_update.Equilibrium(
+        tokamak=tokamak, Rmin=0.1, Rmax=2.0, Zmin=-2.2, Zmax=2.2, nx=65, ny=129
+    )
+    eq.tokamak_psi = eq.tokamak.getPsitokamak(eq._vgreen)
+    return eq
 
 
 @pytest.fixture
-def mastu_machine(_mastu_machine_template):
-    return copy_tokamak(_mastu_machine_template)
+def mastu_eq(base_eq):
+    return base_eq.create_auxiliary_equilibrium()
 
 
-def test_flux_average_circular_plasma(mastu_machine):
+def test_flux_average_circular_plasma(mastu_eq):
     """
     Circular flux surfaces of radius r = a sqrt(psi_N) about (R0, 0), with psi quadratic in r.
 
@@ -57,11 +61,9 @@ def test_flux_average_circular_plasma(mastu_machine):
     of R dl). For f = 1/R^2 this gives <1/R^2> = 1 / (R0 sqrt(R0^2 - r^2)).
     """
     R0, a = 0.9, 0.4
-    eq = equilibrium_update.Equilibrium(
-        tokamak=mastu_machine, Rmin=0.1, Rmax=2.0, Zmin=-2.2, Zmax=2.2, nx=65, ny=129
-    )
+    eq = mastu_eq
     target = 1.0 - ((eq.R - R0) ** 2 + eq.Z**2) / a**2
-    eq.plasma_psi = target - eq.tokamak.getPsitokamak(eq._vgreen)
+    eq.set_plasma_psi(target - eq.tokamak.getPsitokamak(eq._vgreen))
     eq.psi_axis, eq.psi_bndry = 1.0, 0.0
 
     psi_n = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
@@ -76,11 +78,9 @@ def test_flux_average_circular_plasma(mastu_machine):
     assert np.allclose(ones, 1.0, rtol=1e-12)
 
 
-def test_flux_average_matches_psi_from_greens(mastu_machine, monkeypatch):
+def test_flux_average_matches_psi_from_greens(mastu_eq, monkeypatch):
     """On a solved diverted equilibrium, grid ``psi()`` matches recomputed ``psiRZ`` averages."""
-    eq = equilibrium_update.Equilibrium(
-        tokamak=mastu_machine, Rmin=0.1, Rmax=2.0, Zmin=-2.2, Zmax=2.2, nx=65, ny=129
-    )
+    eq = mastu_eq
     profiles = ConstrainPaxisIp(
         eq=eq, paxis=8e3, Ip=6e5, fvac=0.5, alpha_m=1.8, alpha_n=1.2
     )

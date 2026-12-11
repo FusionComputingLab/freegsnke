@@ -2532,10 +2532,11 @@ class Equilibrium:
 
         Notes
         -----
-        The normalised psi at the grid points is taken from the stored total
-        psi (``psi()``), not from ``psiNRZ``, which computes the coil flux again from
-        every coil's Greens functions. The values agree to rounding (about 1e-15), and
-        it is much faster (about 4 ms in place of about 1 s on a 65 x 65 MAST-U grid).
+        Normalised poloidal flux on the grid is computed from ``psi()`` (which
+        combines ``plasma_psi`` with the precomputed coil Green's functions)
+        rather than re-evaluating every coil's Green's functions via
+        ``psiNRZ``. Both agree to floating-point rounding while avoiding
+        redundant coil flux calculations.
         """
 
         # cannot solve for psi_n = 0 or 1, so clip

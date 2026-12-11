@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 
 from freegsnke import GSstaticsolver, build_machine, equilibrium_update
+from freegsnke.build_machine import copy_tokamak
 from freegsnke.jtor_update import ConstrainPaxisIp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,13 +35,18 @@ EXAMPLE_DATA_DIR = REPO_ROOT / "examples" / "data"
 
 
 @pytest.fixture(scope="module")
-def mastu_machine():
+def _mastu_machine_template():
     return build_machine.tokamak(
         active_coils_path=str(MASTU_CONFIG_DIR / "MAST-U_like_active_coils.pickle"),
         passive_coils_path=str(MASTU_CONFIG_DIR / "MAST-U_like_passive_coils.pickle"),
         limiter_path=str(MASTU_CONFIG_DIR / "MAST-U_like_limiter.pickle"),
         wall_path=str(MASTU_CONFIG_DIR / "MAST-U_like_wall.pickle"),
     )
+
+
+@pytest.fixture
+def mastu_machine(_mastu_machine_template):
+    return copy_tokamak(_mastu_machine_template)
 
 
 def test_flux_average_circular_plasma(mastu_machine):

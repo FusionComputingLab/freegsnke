@@ -365,7 +365,7 @@ def optimise(
             picard.solve(eq, eq._profiles, eq._constraints)
             # Call user-supplied evaluation function
             return measure(eq)
-        except:
+        except Exception:
             # Solve failed.
             return float("inf")
 

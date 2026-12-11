@@ -706,7 +706,7 @@ class NKGSsolver:
 
         try:
             eq.tokamak_psi = self.tokamak_psi.reshape(self.nx, self.ny)
-        except:
+        except Exception:
             pass
 
     def relative_norm_residual(self, res: np.ndarray, psi: np.ndarray) -> float:
@@ -1031,7 +1031,7 @@ class NKGSsolver:
                 control_trial_psi = True
                 log.append("Initial guess for plasma_psi successful, residual found.")
 
-            except:
+            except Exception:
                 trial_plasma_psi /= 0.8
                 n_up += 1
                 log.append("Initial guess for plasma_psi failed, trying to scale...")
@@ -1200,7 +1200,7 @@ class NKGSsolver:
 
                     else:
                         starting_direction = np.copy(res0)
-                except:
+                except Exception:
                     starting_direction = np.copy(res0)
                 rel_change = 1.0 * new_rel_change
                 norm_rel_change = 1.0 * new_norm_rel_change

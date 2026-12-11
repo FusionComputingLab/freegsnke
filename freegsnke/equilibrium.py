@@ -2545,7 +2545,8 @@ class Equilibrium:
             psi_n = np.clip(psi_n, 0.01, 0.99)
 
         # extract normalised psi, masking outside limiter
-        psi_n_grid = (self.psi() - self.psi_axis) / (self.psi_bndry - self.psi_axis)
+        psi_grid = self.psi()
+        psi_n_grid = (psi_grid - self.psi_axis) / (self.psi_bndry - self.psi_axis)
         masked_psi = np.ma.array(psi_n_grid, mask=self.mask_outside_limiter)
 
         # magnetic axis location does not depend on psi_n - compute once
@@ -2553,9 +2554,7 @@ class Equilibrium:
 
         # spline of the total (plasma + coil) psi field, reused below to get
         # cheap Br/Bz/Bpol on each flux surface via derivatives of the spline
-        psi_total_func = interpolate.RectBivariateSpline(
-            self.R_1D, self.Z_1D, self.psi()
-        )
+        psi_total_func = interpolate.RectBivariateSpline(self.R_1D, self.Z_1D, psi_grid)
 
         # single contour generator, reused for every psi_n level instead of
         cont_gen = contourpy.contour_generator(

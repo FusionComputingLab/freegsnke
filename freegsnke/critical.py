@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import warnings
+from functools import lru_cache
 from typing import Callable
 
 import numpy as np
@@ -355,11 +356,11 @@ def find_critical(
 
 # # this is 10x faster if the numba import works; otherwise, @njit is the identity and fastcrit is 3x faster anyways
 @njit(cache=True, fastmath=True)
-def scan_for_crit(
+def _scan_critical_seeds(
     R: np.ndarray, Z: np.ndarray, psi: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Scans the grid for critical points of the total poloidal flux map ψ.
+    Scan for coarse critical points, retaining the candidate grid indices.
 
     Candidate points are local minima of |grad psi|^2 on the grid, refined by a
     single quadratic (Newton) step and classified as O- or X-points by the sign
@@ -377,9 +378,9 @@ def scan_for_crit(
     Returns
     -------
     opoint : np.ndarray
-        O-point locations and flux values (R, Z, psi) as rows, shape (n_o, 3).
+        O-point rows (R, Z, psi, i, j), shape (n_o, 5).
     xpoint : np.ndarray
-        X-point locations and flux values (R, Z, psi) as rows, shape (n_x, 3).
+        X-point rows (R, Z, psi, i, j), shape (n_x, 5).
     """
 
     dR = R[1, 0] - R[0, 0]
@@ -389,19 +390,20 @@ def scan_for_crit(
         0.5 * (psi[1:-1, 2:] - psi[1:-1, :-2]) / dZ
     ) ** 2
     #
-    xpoint = [(-999.0, -999.0, -999.0)]
-    opoint = [(-999.0, -999.0, -999.0)]
+    xpoint = [(-999.0, -999.0, -999.0, -999, -999)]
+    opoint = [(-999.0, -999.0, -999.0, -999, -999)]
     # start off by finding coarse values of Bp2 closest to 0.0 as in Ben Dudsons's routine
     for i in range(1, len(Bp2) - 1):
         for j in range(1, len(Bp2[0]) - 1):
             if (
-                (Bp2[i, j] < Bp2[i + 1, j + 1])
-                and (Bp2[i, j] < Bp2[i + 1, j])
-                and (Bp2[i, j] < Bp2[i + 1, j - 1])
+                # Resolve equal neighbouring minima by grid order.
+                (Bp2[i, j] <= Bp2[i + 1, j + 1])
+                and (Bp2[i, j] <= Bp2[i + 1, j])
+                and (Bp2[i, j] <= Bp2[i + 1, j - 1])
                 and (Bp2[i, j] < Bp2[i - 1, j + 1])
                 and (Bp2[i, j] < Bp2[i - 1, j])
                 and (Bp2[i, j] < Bp2[i - 1, j - 1])
-                and (Bp2[i, j] < Bp2[i, j + 1])
+                and (Bp2[i, j] <= Bp2[i, j + 1])
                 and (Bp2[i, j] < Bp2[i, j - 1])
             ):
                 # Found local minimum
@@ -430,7 +432,7 @@ def scan_for_crit(
                     est_psi = psi[i, j] + 0.5 * (
                         fR * delta_R + fZ * delta_Z
                     )  # + 0.5*(fRR*delta_R**2 + fZZ*delta_Z**2 + fRZ*delta_R*delta_Z)
-                    crpoint = (R0 + delta_R, Z0 + delta_Z, est_psi)
+                    crpoint = (R0 + delta_R, Z0 + delta_Z, est_psi, i, j)
                     if det > 0.0:
                         # opoint = [crpoint] + opoint
                         opoint.append(crpoint)
@@ -448,6 +450,114 @@ def scan_for_crit(
     return opoint, xpoint
 
 
+@njit(cache=True, fastmath=True)
+def scan_for_crit(
+    R: np.ndarray, Z: np.ndarray, psi: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return unordered quadratic O/X estimates as (R, Z, psi) rows.
+
+    Equal neighbouring minima retain one candidate. The equilibrium-oriented
+    ``fastcrit`` wrapper additionally refines these estimates on cubic patches.
+
+    Parameters
+    ----------
+    R, Z : np.ndarray
+        Uniform grid coordinates, each of shape (nx, ny).
+    psi : np.ndarray
+        Total poloidal flux on the grid [Webers/2pi].
+
+    Returns
+    -------
+    opoint, xpoint : np.ndarray
+        Unordered O- and X-point arrays with (R, Z, psi) rows.
+    """
+    opoint, xpoint = _scan_critical_seeds(R, Z, psi)
+    return opoint[:, :3], xpoint[:, :3]
+
+
+@lru_cache(maxsize=1)
+def _critical_patch_basis() -> interpolate.BSpline:
+    """Cache the not-a-knot cubic basis for a seven-point uniform grid."""
+    return interpolate.make_interp_spline(np.arange(7.0), np.eye(7), k=3)
+
+
+def _refine_critical_patches(
+    R: np.ndarray,
+    Z: np.ndarray,
+    psi: np.ndarray,
+    opoint: np.ndarray,
+    xpoint: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Refine O/X seeds on fixed 7x7 cubic patches of the original flux grid.
+
+    Patches are centred on each coarse candidate, shifted inward at domain
+    edges. Newton iteration must converge nearby, within the patch, and keep
+    the O/X classification. Grids smaller than seven points retain the coarse
+    estimates. Returned rows contain (R, Z, psi), without the seed indices.
+
+    Parameters
+    ----------
+    R, Z : np.ndarray
+        Uniform grid coordinates, each of shape (nx, ny).
+    psi : np.ndarray
+        Total poloidal flux on the grid [Webers/2pi].
+    opoint, xpoint : np.ndarray
+        Coarse O/X estimates with (R, Z, psi, i, j) rows.
+
+    Returns
+    -------
+    opoint, xpoint : np.ndarray
+        Accepted refined points with (R, Z, psi) rows.
+    """
+    points = np.vstack((opoint, xpoint))
+    if not len(points) or min(R.shape) < 7:
+        return opoint[:, :3], xpoint[:, :3]
+    spacing = np.array([R[1, 0] - R[0, 0], Z[0, 1] - Z[0, 0]])
+    lo = np.clip(points[:, 3:].astype(int) - 3, 0, np.array(R.shape) - 7)
+    offsets = np.arange(7)
+    patches = psi[
+        lo[:, 0, None, None] + offsets[None, :, None],
+        lo[:, 1, None, None] + offsets[None, None, :],
+    ]
+    origin = np.column_stack((R[lo[:, 0], 0], Z[0, lo[:, 1]]))
+    positions = (points[:, :2] - origin) / spacing
+    kind = np.r_[np.ones(len(opoint)), -np.ones(len(xpoint))]
+    basis = _critical_patch_basis()
+
+    def derivatives(x: np.ndarray) -> list[np.ndarray]:
+        """Evaluate flux, gradient and Hessian on all candidate patches."""
+        u = [basis(x[:, 0], nu=n) for n in (0, 1, 2)]
+        v = [basis(x[:, 1], nu=n) for n in (0, 1, 2)]
+        return [
+            np.einsum("pi,pij,pj->p", u[a], patches, v[b])
+            for a, b in ((0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2))
+        ]
+
+    valid = np.ones(len(points), dtype=bool)
+    for _ in range(12):
+        _, gr, gz, rr, rz, zz = derivatives(positions)
+        det = rr * zz - rz * rz
+        valid &= np.isfinite(det) & (det != 0)
+        step = np.zeros_like(positions)
+        np.divide(zz * gr - rz * gz, det, out=step[:, 0], where=valid)
+        np.divide(rr * gz - rz * gr, det, out=step[:, 1], where=valid)
+        positions -= step
+        physical = origin + positions * spacing
+        valid &= np.linalg.norm(physical - points[:, :2], axis=1) < 2 * np.linalg.norm(
+            spacing
+        )
+        valid &= np.all((positions >= 0) & (positions <= 6), axis=1)
+        if np.max(np.linalg.norm(step * spacing, axis=1), initial=0) < 1e-11:
+            break
+    value, gr, gz, rr, rz, zz = derivatives(positions)
+    valid &= np.hypot(gr / spacing[0], gz / spacing[1]) < (
+        1e-9 * max(np.ptp(psi), 1e-12) / min(spacing)
+    )
+    valid &= kind * (rr * zz - rz * rz) > 0
+    result = np.column_stack((origin + positions * spacing, value))
+    return result[valid & (kind > 0)], result[valid & (kind < 0)]
+
+
 def fastcrit(
     R: np.ndarray,
     Z: np.ndarray,
@@ -456,6 +566,9 @@ def fastcrit(
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Finds and orders the critical points in the total poloidal flux map ψ.
+
+    Coarse candidates are refined on local 7x7 cubic flux patches before
+    ordering, reducing fitting-window jumps as the candidate grid point moves.
 
     Parameters
     ----------
@@ -486,7 +599,9 @@ def fastcrit(
         If no (valid) O-points are found.
     """
 
-    opoint, xpoint = scan_for_crit(R, Z, psi)
+    opoint, xpoint = _refine_critical_patches(
+        R, Z, psi, *_scan_critical_seeds(R, Z, psi)
+    )
 
     len_opoint = len(opoint)
     if len_opoint == 0:

@@ -170,3 +170,53 @@ def test_geom_inside_mask_with_horizontally_aligned_xpoint():
     mask = critical.geom_inside_mask(r2d, z2d, opoints, xpoints)
 
     assert np.array_equal(mask, r2d > 1.0)
+
+
+@pytest.mark.parametrize("core_sign", [-1, 1])
+def test_subgrid_xpoint_motion_preserves_current_source(core_sign):
+    r = np.linspace(0.3, 1.3, 17)
+    z = np.linspace(-1.2, 1.2, 25)
+    R, Z = np.meshgrid(r, z, indexing="ij")
+    midpoint = 0.5 * (r[8] + r[9])
+    a = 0.7
+    sources = []
+    for shift in [-1e-10, 1e-10]:
+        rx = midpoint + shift
+        psi = (R - rx) ** 2 + (Z**2 - a**2) ** 2
+        opoint = np.array([[rx, core_sign * a, 0.0]])
+        xpoint = np.array([[rx, 0.0, a**4]])
+        mask = critical.inside_mask(R, Z, psi, opoint, xpoint)
+        iz = int(np.argmin(abs(z - core_sign * 0.1)))
+        # Both cells are inside the core, on opposite edges of the moving box.
+        assert mask[7, iz] and mask[10, iz]
+        # Restoring the box must not include the private-flux lobe.
+        assert not np.any(mask[:, core_sign * z < -0.05])
+        sources.append(mask * np.clip(1 - psi / a**4, 0, None))
+    assert np.max(abs(sources[1] - sources[0])) < 1e-8
+
+
+@pytest.mark.parametrize("excluded_value", [1.0, 2.0])
+def test_xpoint_restoration_respects_the_limiter_mask(excluded_value):
+    r = np.linspace(0.3, 1.3, 17)
+    z = np.linspace(-1.2, 0.8, 21)
+    R, Z = np.meshgrid(r, z, indexing="ij")
+    rx = 0.5 * (r[8] + r[9])
+    a = 0.7
+    psi = (R - rx) ** 2 + (Z**2 - a**2) ** 2
+    excluded = np.zeros_like(psi)
+    iz = int(np.argmin(abs(z + 0.1)))
+    # One cell inside the temporary box, one elsewhere in the core.
+    excluded[7, iz] = excluded[8, 5] = excluded_value
+    original_excluded = excluded.copy()
+    mask = critical.inside_mask(
+        R,
+        Z,
+        psi,
+        np.array([[rx, -a, 0.0]]),
+        np.array([[rx, 0.0, a**4]]),
+        mask_outside_limiter=excluded,
+    )
+    assert not np.any(mask[excluded > 0])
+    assert np.any(mask)
+    assert mask.dtype == bool
+    np.testing.assert_array_equal(excluded, original_excluded)

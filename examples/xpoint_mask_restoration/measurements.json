@@ -1,0 +1,25 @@
+{
+  "analytic": {
+    "smallest_displacement_m": 1e-12,
+    "previous_source_jump": 0.003793992085849518,
+    "restored_source_jump": 7.809086710608426e-12
+  },
+  "simulation": {
+    "Previous mask": {
+      "max_current_density_jump_A_per_m2": 41214.615013342016
+    },
+    "Restored X-point cells": {
+      "max_current_density_jump_A_per_m2": 3.5356606531422585e-10
+    },
+    "relative_plasma_flux_difference": 8.583006227515216e-18,
+    "provenance": {
+      "shot": 54114,
+      "simulation_time_s": 0.3944,
+      "initial_plasma_current_relative_shift": 0.001,
+      "simulation_source_commit": "06d1361a692b8c18b288f80c50273d14fcc896c9",
+      "description": "Two bracketing GS trial flux fields at a nearest-grid X-point transition; not two different experimental equilibria or accepted converged solutions.",
+      "critical_points": "Stored per field to isolate mask restoration from critical-point finding.",
+      "alpha_beta": "Leading Lao85 coefficients; zero-edge closure enabled; Ip normalization enabled."
+    }
+  }
+}

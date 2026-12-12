@@ -222,7 +222,8 @@ class nl_solver:
         dIydtheta : np.ndarray, optional
             Plasma current Jacobian wrt profile parameters.
         target_relative_tolerance_linearization : float, default=1e-8
-            Relative tolerance for GS solve during Jacobian computation.
+            Relative GS tolerance for the reference and perturbed equilibria
+            during Jacobian computation.
         target_dIy : float, default=1e-3
             Target perturbation size for Jacobian finite differences.
         force_core_mask_linearization : bool, default=False
@@ -418,12 +419,10 @@ class nl_solver:
                 "The GSStaticSolver provided seems to have been initialized with `cache_greens=False`. "
                 "Evolutive solves without cached greens are discouraged: a heavy performance cost is expected."
             )
-        self.NK.forward_solve(
+        self._converge_linearization_reference(
             eq,
             profiles,
-            target_relative_tolerance=target_relative_tolerance_linearization,
-            verbose=False,
-            force_up_down_symmetric=self.force_up_down_symmetric,
+            target_relative_tolerance_linearization,
         )
 
         # set internal copy of the equilibrium and profile
@@ -3239,7 +3238,8 @@ class nl_solver:
             Profiles of the initial equilibrium, used to assign the total plasma current.
         target_relative_tolerance_linearization : float, default=1e-7
             Relative tolerance for static Grad–Shafranov solves during initialization
-            and Jacobian computation. This does not affect the solver's runtime tolerance.
+            and Jacobian computation, including the reference at relinearization.
+            Subsequent timesteps retain their internally scaled GS tolerance.
         dIydI : np.ndarray, optional
             Jacobian of plasma current distribution with respect to metal currents and total plasma current.
             Shape (np.sum(plasma_domain_mask), n_metal_modes+1).
@@ -3300,12 +3300,10 @@ class nl_solver:
         self.assign_currents(self.currents_vec, profiles=self.profiles1, eq=self.eq1)
         # Then the equilibrium is solved again to ensure it is the solution relevant to the truncated currents,
         # and not to the full set of vessel currents!
-        self.NK.forward_solve(
+        self._converge_linearization_reference(
             self.eq1,
             self.profiles1,
-            target_relative_tolerance=target_relative_tolerance_linearization,
-            suppress=True,
-            force_up_down_symmetric=self.force_up_down_symmetric,
+            target_relative_tolerance_linearization,
         )
 
         # self.eq2 and self.profiles2 are used as auxiliary objects when solving for the dynamics
@@ -3361,16 +3359,41 @@ class nl_solver:
             Myy_hatIy0=self.Myy_hatIy0,
         )
 
+    def _converge_linearization_reference(
+        self, eq: object, profiles: object, tolerance: float
+    ) -> None:
+        """Solve and check the reference using the perturbation-solve tolerance.
+
+        The static solver evaluates the current reference residual and performs
+        iterations only when necessary. An unchecked best iterate must not
+        become the subtracted reference in finite differences.
+        """
+        self.NK.forward_solve(
+            eq,
+            profiles,
+            target_relative_tolerance=tolerance,
+            suppress=True,
+            force_up_down_symmetric=self.force_up_down_symmetric,
+        )
+        if (
+            not np.isfinite(self.NK.relative_change)
+            or self.NK.relative_change > tolerance
+        ):
+            raise RuntimeError(
+                "Reference GS solve did not converge: relative residual "
+                f"{self.NK.relative_change:.6g}, requested {tolerance:.6g}; "
+                "linearization rejected"
+            )
+
     def relinearise(self, *, verbose: bool = False) -> None:
         """
         Recompute (relinearise) the linearisation of the equilibrium
         problem around the current plasma state.
 
-        This method temporarily constructs auxiliary equilibria and profile
-        objects in order to rebuild all linearised operators and sensitivity
-        matrices used by the solver. After the linearisation operators are
-        rebuilt, the original equilibria and profiles are restored so that the
-        nonlinear state of the main solver remains unchanged.
+        First reconverge the reference at the user-selected linearization
+        tolerance, keeping its currents and profile parameters fixed. Then use
+        auxiliary equilibria to rebuild the operators around that accepted
+        reference. The timestep's internally scaled GS tolerance is unchanged.
 
         Parameters
         ----------
@@ -3382,6 +3405,25 @@ class nl_solver:
 
         log_level = logging.INFO if verbose else logging.DEBUG
         logger.log(log_level, "Relinearising around the current plasma")
+
+        reference_eq = self.eq1.create_auxiliary_equilibrium()
+        reference_profiles = self.profiles1.copy()
+        rng_state = deepcopy(self.NK.rng.bit_generator.state)
+        try:
+            self._converge_linearization_reference(
+                reference_eq,
+                reference_profiles,
+                self._target_relative_tolerance_linearization,
+            )
+        finally:
+            self.NK.rng.bit_generator.state = rng_state
+
+        self.eq1, self.profiles1 = reference_eq, reference_profiles
+        self.eq2 = self.eq1.create_auxiliary_equilibrium()
+        self.profiles2 = self.profiles1.copy()
+        self.Iy = self.limiter_handler.Iy_from_jtor(self.profiles1.jtor)
+        self.hatIy = self.limiter_handler.normalize_sum(self.Iy)
+        self.make_blended_hatIy(self.hatIy)
 
         # create and store auxiliary copies of eq and profiles
         original_eq1 = self.eq1.create_auxiliary_equilibrium()

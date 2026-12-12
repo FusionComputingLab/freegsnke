@@ -3360,6 +3360,7 @@ class nl_solver:
             hatIy0=self.blended_hatIy,
             Myy_hatIy0=self.Myy_hatIy0,
         )
+        self._linearization_limited = bool(self.profiles1.flag_limiter)
 
     def relinearise(self, *, verbose: bool = False) -> None:
         """
@@ -3436,6 +3437,7 @@ class nl_solver:
 
         # store norm of jtor at relinearisation point (used for next relinearisation triggering)
         self.jtor0 = self.profiles1.jtor
+        self._linearization_limited = bool(self.profiles1.flag_limiter)
 
     def step_complete_assign(
         self, working_relative_tol_GS: float, from_linear: bool = False
@@ -4092,6 +4094,7 @@ class nl_solver:
         GS convergence criterion are satisfied.
         6. If ``relinearise_threshold`` is set and the baseline toroidal current
         changes sufficiently, trigger a full relinearisation before continuing.
+        With GS enabled, a diverted/limited transition also triggers a rebuild.
         7. On convergence, commit the solution to the object's internal state.
 
         Parameters
@@ -4141,6 +4144,7 @@ class nl_solver:
             If None or linear_only=False, no relinearisation occurs.
             If no_GS=False, triggers a relinearisation when the change in toroidal current
             since the last linearisation exceeds this relative threshold (float).
+            A diverted/limited transition also triggers a relinearisation in this mode.
             If no_GS=True, triggers a relinearisation when the absolute change in the descriptors
             exceeds this threshold(s). If this threshold is scalar then the maximum absolute
             change is considered otherwise an elementwise comparison occurs.
@@ -4210,6 +4214,9 @@ class nl_solver:
                     self.profiles1.jtor - self.jtor0
                 ) / np.linalg.norm(self.jtor0)
                 relinearise = self.relinearise_criteria >= relinearise_threshold
+                relinearise |= (
+                    bool(self.profiles1.flag_limiter) != self._linearization_limited
+                )
 
         if linear_only and relinearise:
             logger.info("Re-linearising around current equilibrium!")
@@ -4226,9 +4233,10 @@ class nl_solver:
                 )
             else:
                 logger.info(
-                    "   Relative relinearisation criteria change = %s%% (threshold = %s%%)",
+                    "   Relative relinearisation criteria change = %s%% (threshold = %s%%); diverted/limited transition = %s",
                     np.round(self.relinearise_criteria * 100, 3),
                     np.round(relinearise_threshold * 100, 3),
+                    bool(self.profiles1.flag_limiter) != self._linearization_limited,
                 )
             self.relinearise(verbose=verbose)
 

@@ -22,7 +22,8 @@ along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING
+from copy import copy
+from typing import TYPE_CHECKING, Any
 
 import cvxpy
 import numpy as np
@@ -241,6 +242,7 @@ class Inverse_optimizer:
         self.weight_isoflux = weight_isoflux
         self.weight_nulls = weight_nulls
         self.weight_psi = weight_psi
+        self.constraint_errors: dict[str, Any] = {}
 
     @staticmethod
     def _extract_isoflux_constraints_weights(
@@ -785,6 +787,135 @@ class Inverse_optimizer:
                 self.psi_plasma_vals = psi_func(
                     self.psi_vals[0], self.psi_vals[1], grid=False
                 )
+
+    def evaluate_constraints(self, eq: object) -> dict[str, Any]:
+        """Evaluate unweighted physical errors and bound violations for all constraints.
+
+        Parameters
+        ----------
+        eq : object
+            Equilibrium with coil currents and plasma flux to assess.
+
+        Returns
+        -------
+        dict of str to Any
+            Dictionary keyed by the configured constraint names
+            (``isoflux_set``, ``null_points``, ``null_points_2nd_order``,
+            ``psi_vals``, ``psi_norm_limits``, ``coil_current_limits``).
+            Bound violations are zero inside the permitted interval.
+        """
+        if not hasattr(self, "control_mask"):
+            self.prepare_for_solve(eq)
+
+        currents = eq.tokamak.current_vec
+        # Reuse the cached Green functions without replacing the optimiser's
+        # plasma samples (which may belong to a Jacobian perturbation).
+        sample = copy(self)
+        sample.build_plasma_vals(eq.plasma_psi)
+
+        errors: dict[str, Any] = {}
+        if self.isoflux_set is not None:
+            errors["isoflux_set"] = [
+                float(np.max(np.abs(currents @ greens + plasma), initial=0.0))
+                for greens, plasma in zip(self.dG_set, sample.d_psi_plasma_vals_iso)
+            ]
+        if self.null_points is not None:
+            errors["null_points"] = np.hypot(
+                currents @ self.Gbr + sample.brp, currents @ self.Gbz + sample.bzp
+            )
+        if self.null_points_2nd_order is not None:
+            _, residual, _ = sample.build_null_points_2nd_order_lsq(currents)
+            br, bz, *gradients = residual.reshape(6, -1)
+            errors["null_points_2nd_order"] = {
+                "bp": np.hypot(br, bz),
+                "max_gradient": np.max(np.abs(gradients), axis=0),
+            }
+        if self.psi_vals is not None:
+            psi = currents @ self.G + sample.psi_plasma_vals
+            errors["psi_vals"] = float(
+                np.max(np.abs(psi - np.mean(psi) - self.psi_vals[2]))
+            )
+        if self.psi_norm_limits is not None:
+            r, z, target, sign = self.psi_norm_limits.T
+            errors["psi_norm_limits"] = float(
+                np.max(sign * (target - eq.psiNRZ(r, z)), initial=0.0)
+            )
+        if self.coil_current_limits is not None:
+            upper, lower = self.coil_current_limits
+            controlled = currents[self.control_mask]
+            violations = [
+                value - bound
+                for value, bound in zip(controlled, upper)
+                if bound is not None
+            ]
+            violations.extend(
+                bound - value
+                for value, bound in zip(controlled, lower)
+                if bound is not None
+            )
+            errors["coil_current_limits"] = float(np.max(violations, initial=0.0))
+
+        self.constraint_errors = errors
+        return errors
+
+    def _format_constraint_errors(
+        self,
+        eq: object,
+        errors: dict[str, Any] | None = None,
+        separator: str = ", ",
+    ) -> str:
+        """Format unweighted magnetic errors and bound violations for logging.
+
+        Parameters
+        ----------
+        eq : object
+            Equilibrium with the accepted coil currents and updated plasma flux.
+        errors : dict of str to Any, optional
+            Precomputed output of :meth:`evaluate_constraints`. Computed from
+            ``eq`` if omitted.
+        separator : str, optional
+            String joining per-constraint entries (default ``", "``).
+
+        Returns
+        -------
+        str
+            Human-readable summary of physical errors for the configured
+            constraints. Bound excess is zero inside the permitted interval.
+        """
+        if errors is None:
+            errors = self.evaluate_constraints(eq)
+
+        parts: list[str] = []
+        if "isoflux_set" in errors:
+            for i, spread in enumerate(errors["isoflux_set"], 1):
+                parts.append(f"isoflux set {i} spread {spread:.3e} Wb/rad")
+        if "null_points" in errors:
+            for r, z, bp in zip(*self.null_points, errors["null_points"]):
+                parts.append(f"null at ({r:g}, {z:g}) m |Bp| {bp:.3e} T")
+        if "null_points_2nd_order" in errors:
+            null2 = errors["null_points_2nd_order"]
+            for r, z, bp, grad in zip(
+                *self.null_points_2nd_order,
+                null2["bp"],
+                null2["max_gradient"],
+            ):
+                parts.append(
+                    f"second-order null at ({r:g}, {z:g}) m |Bp| {bp:.3e} T, "
+                    f"max field-gradient component {grad:.3e} T/m"
+                )
+        if "psi_vals" in errors:
+            parts.append(
+                f"max centred flux target error {errors['psi_vals']:.3e} Wb/rad"
+            )
+        if "psi_norm_limits" in errors:
+            parts.append(
+                f"max normalised flux bound violation {errors['psi_norm_limits']:.3e}"
+            )
+        if "coil_current_limits" in errors:
+            parts.append(
+                f"max coil-current bound violation {errors['coil_current_limits']:.3e} A"
+            )
+        return separator.join(parts)
 
     def build_isoflux_lsq(
         self, full_currents_vec: np.ndarray

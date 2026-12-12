@@ -5,6 +5,8 @@ make clean
 echo "Copying notebook files"
 mkdir -p notebooks
 cp ../examples/example*.ipynb notebooks
+mkdir -p notebooks/freegsnke-jax
+cp ../examples/freegsnke-jax/example*.ipynb notebooks/freegsnke-jax
 cp -r ../examples/data notebooks
 
 echo "Copying images"

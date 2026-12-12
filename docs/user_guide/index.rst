@@ -16,3 +16,4 @@ The notebooks are displayed statically on the following pages, but running them 
 
     logging
     ../notebooks/example*
+    ../notebooks/freegsnke-jax/example*

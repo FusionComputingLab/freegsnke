@@ -993,6 +993,9 @@ class NKGSsolver:
         nonlinear free-boundary equilibrium problems.
         """
 
+        if not np.isfinite(target_relative_tolerance) or target_relative_tolerance <= 0:
+            raise ValueError("target_relative_tolerance must be finite and positive")
+
         # suppress overrides verbose
         if suppress:
             verbose = False

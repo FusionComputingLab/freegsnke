@@ -2529,6 +2529,14 @@ class Equilibrium:
         psi_n : np.ndarray
             The values of psi_n used to calculate each value in flux_averaged_quantity (may be different
             to the input psi_n if the input array had values outside [0.01, 0.99]).
+
+        Notes
+        -----
+        Normalised poloidal flux on the grid is computed from ``psi()`` (which
+        combines ``plasma_psi`` with the precomputed coil Green's functions)
+        rather than re-evaluating every coil's Green's functions via
+        ``psiNRZ``. Both agree to floating-point rounding while avoiding
+        redundant coil flux calculations.
         """
 
         # cannot solve for psi_n = 0 or 1, so clip
@@ -2538,18 +2546,16 @@ class Equilibrium:
             psi_n = np.clip(psi_n, 0.01, 0.99)
 
         # extract normalised psi, masking outside limiter
-        masked_psi = np.ma.array(
-            self.psiNRZ(R=self.R, Z=self.Z), mask=self.mask_outside_limiter
-        )
+        psi_grid = self.psi()
+        psi_n_grid = (psi_grid - self.psi_axis) / (self.psi_bndry - self.psi_axis)
+        masked_psi = np.ma.array(psi_n_grid, mask=self.mask_outside_limiter)
 
         # magnetic axis location does not depend on psi_n - compute once
         mag_axis = self.magneticAxis()[0:2]
 
         # spline of the total (plasma + coil) psi field, reused below to get
         # cheap Br/Bz/Bpol on each flux surface via derivatives of the spline
-        psi_total_func = interpolate.RectBivariateSpline(
-            self.R_1D, self.Z_1D, self.psi()
-        )
+        psi_total_func = interpolate.RectBivariateSpline(self.R_1D, self.Z_1D, psi_grid)
 
         # single contour generator, reused for every psi_n level instead of
         cont_gen = contourpy.contour_generator(

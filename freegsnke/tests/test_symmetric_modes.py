@@ -209,6 +209,9 @@ def test_even_no_gs_relinearisation_advances_time_only_once():
             self.profiles1 = object()
             self.profiles_parameters_vec = np.empty(0)
             self.profiles_type = "test"
+            self.profiles_param = None
+            self.n_profiles_parameters = 0
+            self.profiles_forcing = "jacobian"
             self.dt_step = 0.01
             self.time = 0.0
             self.step_no = 0
@@ -244,7 +247,9 @@ def test_even_no_gs_relinearisation_advances_time_only_once():
         def check_and_change_plasma_resistivity(self, plasma_resistivity):
             return None
 
-        def set_linear_solution(self, active_voltage_vec, dtheta_dt, no_GS):
+        def set_linear_solution(
+            self, active_voltage_vec, dtheta_dt, no_GS, dIy_profiles_dt=None
+        ):
             self.trial_currents = self.currents_vec.copy()
 
         def step_complete_assign(self, working_relative_tol_GS, from_linear=False):

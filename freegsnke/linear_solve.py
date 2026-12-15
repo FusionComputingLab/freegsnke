@@ -265,9 +265,9 @@ class linear_solver:
               B = dIy/dIp
               C = dIy/plasmapars
 
-        The matrices ``M0matrix``, ``dMmatrix``, ``Mmatrix`` and (if ``dIydtheta`` is
-        not None) ``forcing_pars_matrix`` are stored as attributes. All inputs are
-        taken from object attributes.
+        The matrices ``M0matrix``, ``dMmatrix``, ``Mmatrix``, ``Pm1Rm1Mey_plus`` and
+        (if ``dIydtheta`` is not None) ``forcing_pars_matrix`` are stored as
+        attributes. All inputs are taken from object attributes.
         """
 
         nRp = (
@@ -306,18 +306,20 @@ class linear_solver:
 
         # build necessary terms to incorporate forcing term from variations of the profile parameters
         # MIdot + RI = V - self.Vm1Rm12Mey_plus@self.dIydpars@d_profiles_pars_dt
+        # (Pm1Rm1Mey_plus also maps a direct rate of change of Iy to the forcing)
+        self.Pm1Rm1Mey_plus = np.concatenate(
+            (self.Pm1Rm1Mey, self.Myy_hatIy0[np.newaxis] / nRp), axis=0
+        )
         self.forcing_pars_matrix = None
         if self.dIydtheta is not None:
-            Pm1Rm1Mey_plus = np.concatenate(
-                (self.Pm1Rm1Mey, self.Myy_hatIy0[np.newaxis] / nRp), axis=0
-            )
-            self.forcing_pars_matrix = np.matmul(Pm1Rm1Mey_plus, self.dIydtheta)
+            self.forcing_pars_matrix = np.matmul(self.Pm1Rm1Mey_plus, self.dIydtheta)
 
     def stepper(
         self,
         It: np.ndarray,
         active_voltage_vec: np.ndarray,
         dtheta_dt: np.ndarray,
+        dIy_profiles_dt: np.ndarray | None = None,
     ) -> np.ndarray:
         """Execute the time advancement using the implicit_euler instance.
 
@@ -330,6 +332,10 @@ class linear_solver:
             voltages applied to the active coils
         dtheta_dt : np.ndarray
             Vector of plasma current density profile parameters derivatives with respect to time.
+        dIy_profiles_dt : np.ndarray or None, optional
+            Rate of change of the plasma cell currents (on the reduced plasma domain)
+            caused by the change in the profiles over the timestep. If provided, it is
+            used for the profile forcing term in place of ``dIydtheta @ dtheta_dt``.
 
         Returns
         -------
@@ -342,8 +348,10 @@ class linear_solver:
         self.forcing[:-1] = np.dot(self.Pm1Rm1, self.empty_U)
         self.forcing[-1] = 0.0
 
-        # additional forcing due to the time derivative of profile parameters
-        if self.forcing_pars_matrix is not None:
+        # additional forcing due to the time derivative of the profiles
+        if dIy_profiles_dt is not None:
+            self.forcing -= np.dot(self.Pm1Rm1Mey_plus, dIy_profiles_dt)
+        elif self.forcing_pars_matrix is not None:
             self.forcing -= np.dot(self.forcing_pars_matrix, dtheta_dt)
 
         Itpdt = self.solver.full_stepper(It, self.forcing)

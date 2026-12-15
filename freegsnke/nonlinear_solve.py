@@ -141,6 +141,7 @@ class nl_solver:
         plasma_descriptor_function: Callable[[object], np.ndarray] | None = None,
         mode_selection: str = "coupling",
         n_linearization_workers: int = 1,
+        profiles_forcing: str = "auto",
         force_up_down_symmetric: bool = False,
         passive_reflection_operator: np.ndarray | None = None,
         remove_odd_passive_modes: bool = True,
@@ -268,6 +269,21 @@ class nl_solver:
             Number of worker processes used to build independent ``dIydI`` and
             ``dIydtheta`` columns during initial and later linearisations. A value
             of 1 retains the serial calculation.
+        profiles_forcing : {"auto", "jacobian", "direct", "none"}, default="auto"
+            How changes of the profiles across a timestep force the linearised
+            circuit equations (i.e. the back-EMF induced by the redistribution of the
+            plasma current):
+            - "jacobian": use ``dIydtheta @ dtheta_dt`` (parametric profiles only).
+            - "direct": whenever the profiles change, solve GS at the currents of time
+              t with the new profiles and use the resulting change in Iy, divided by
+              the timestep. This costs one extra GS solve per such step, but needs no
+              Jacobian and works for any profiles (including `GeneralPprimeFFprime`).
+            - "none": ignore the forcing.
+            - "auto": "direct" for non-parametric profiles (no profile parameters),
+              otherwise "jacobian".
+            The forcing only affects the linearised solution, i.e. the result when
+            `linear_only=True` and the initial guess of the nonlinear solve. It is not
+            applied when `no_GS=True`.
         myy_type: str, default="reduced"
             Either "reduced" to define Myy over reduced domain in real space, or "fft" to define Myy
             over the full domain in Fourier space.
@@ -280,7 +296,8 @@ class nl_solver:
             If `mode_selection` is not "coupling" or "timescale", if
             `min_dIy_dI` > `threshold_dIy_dI` (when coupling-based selection is used
             with `fix_n_vessel_modes` < 0), if `automatic_timestep` is not a pair of
-            numbers, or if `n_linearization_workers` is not a positive integer.
+            numbers, if `n_linearization_workers` is not a positive integer, or if
+            `profiles_forcing` is not one of the accepted values.
         """
 
         # grid parameters
@@ -441,6 +458,19 @@ class nl_solver:
 
         # Extract relevant information on the type of profiles function used and on the actual value of associated parameters
         self.get_profiles_values(profiles)
+
+        # how changes of the profiles force the linearised circuit equations
+        valid_profiles_forcing = ("auto", "jacobian", "direct", "none")
+        if profiles_forcing not in valid_profiles_forcing:
+            raise ValueError(
+                f"profiles_forcing must be one of {valid_profiles_forcing}; "
+                f"received {profiles_forcing!r}."
+            )
+        if profiles_forcing == "auto":
+            profiles_forcing = (
+                "direct" if self.n_profiles_parameters == 0 else "jacobian"
+            )
+        self.profiles_forcing = profiles_forcing
 
         self.plasma_norm_factor = plasma_norm_factor
         self.dt_step = full_timestep
@@ -714,7 +744,7 @@ class nl_solver:
                     getattr(profiles, self.profiles_param) * 1e-2, 1e-4
                 )
 
-        else:  # lao
+        elif self.profiles_type == "Lao85":
             # alpha coeffs
             self.starting_dtheta[0 : self.n_profiles_parameters_alpha] = (
                 self.profiles_parameters_vec[self.profiles_alpha_indices] * 1e-3
@@ -1250,6 +1280,7 @@ class nl_solver:
         active_voltage_vec: np.ndarray,
         dtheta_dt: np.ndarray,
         no_GS: bool = False,
+        dIy_profiles_dt: np.ndarray | None = None,
     ) -> None:
         """
         Compute an initial nonlinear solve guess using the linearised dynamics.
@@ -1268,6 +1299,10 @@ class nl_solver:
         no_GS : bool, optional
             If True, skip the Grad–Shafranov solve for the trial currents (only
             `trial_currents` and `trial_plasma_psi` are set).
+        dIy_profiles_dt : np.ndarray or None, optional
+            Rate of change of Iy caused by the change in the profiles (see
+            `calculate_dIy_profiles_dt`). If provided, it is used for the profile
+            forcing in place of `dtheta_dt`.
 
         Notes
         -----
@@ -1286,10 +1321,39 @@ class nl_solver:
             It=self.currents_vec,
             active_voltage_vec=active_voltage_vec,
             dtheta_dt=dtheta_dt,
+            dIy_profiles_dt=dIy_profiles_dt,
         )
         if not no_GS:
             self.assign_currents_solve_GS(self.trial_currents, self.rtol_NK)
         self.trial_plasma_psi = np.copy(self.eq2.plasma_psi)
+
+    def calculate_dIy_profiles_dt(self) -> np.ndarray:
+        """
+        Calculate the rate of change of Iy caused by the change in the profiles.
+
+        Solves GS at the currents of time t (`self.currents_vec`) with the updated
+        profiles (`self.profiles2`) and compares the resulting plasma current
+        distribution with the one at time t (`self.Iy`), i.e.
+
+            dIy/dt = [Iy(I(t), profiles(t+dt)) - Iy(I(t), profiles(t))] / dt.
+
+        This is the quantity approximated by ``dIydtheta @ dtheta_dt`` when the
+        profiles are parametric. As the total plasma current is unchanged, it
+        describes a redistribution of the plasma current.
+
+        Returns
+        -------
+        np.ndarray
+            Rate of change of the plasma cell currents on the reduced plasma domain.
+
+        Notes
+        -----
+        Modifies `self.eq2` and `self.profiles2.jtor` (these are auxiliary objects
+        that are re-solved when the linearised solution is calculated).
+        """
+        self.assign_currents_solve_GS(self.currents_vec, self.rtol_NK)
+        dIy = self.limiter_handler.Iy_from_jtor(self.profiles2.jtor) - self.Iy
+        return dIy / self.dt_step
 
     def prepare_build_dIydtheta(
         self,
@@ -2758,7 +2822,14 @@ class nl_solver:
 
         # build/update dIydtheta
         if dIydtheta is None and force_core_mask_linearization is False:
-            if self.dIydtheta_ICs is None:
+            if self.dIydtheta_ICs is None and self.n_profiles_parameters == 0:
+                # non-parametric profiles (e.g. GeneralPprimeFFprime): there are
+                # no profile parameters, so the Jacobians have no columns
+                self.dIydtheta = np.zeros((self.plasma_domain_size, 0))
+                self.dvdtheta = np.zeros((self.initial_plasma_descriptors.shape[0], 0))
+                self.initial_profiles_plasma_descriptor = np.zeros(0)
+                self.dIydtheta_ICs = np.copy(self.dIydtheta)
+            elif self.dIydtheta_ICs is None:
                 logger.info(
                     "Building the %s x %s Jacobian (dIy/dtheta) of plasma current density (inside the LCFS) with respect to all plasma current density profile parameters within Jtor.",
                     self.plasma_domain_size,
@@ -2777,21 +2848,9 @@ class nl_solver:
 
                 profiles_copy = profiles.copy()
 
-                if self.profiles_param is not None:
-                    self.initial_profiles_plasma_descriptor = np.array(
-                        [
-                            profiles.alpha_m,
-                            profiles.alpha_n,
-                            getattr(profiles, self.profiles_param),
-                        ]
-                    )
-                else:
-                    self.initial_profiles_plasma_descriptor = np.concatenate(
-                        (
-                            profiles.alpha[: self.n_profiles_parameters_alpha],
-                            profiles.beta[: self.n_profiles_parameters_beta],
-                        )
-                    )
+                self.initial_profiles_plasma_descriptor = (
+                    self.independent_profiles_parameters(profiles)
+                )
 
                 # First estimate perturbations that produce the requested Iy change.
                 column_results = self._build_dIydtheta_columns(
@@ -3088,9 +3147,20 @@ class nl_solver:
         profiles : FreeGSNKE profiles object
             The profiles object of the initial equilibrium. This provides the parameters
             defining the plasma current density profile, e.g., alpha_m, alpha_n, paxis,
-            betap, Beta0, or Lao coefficients.
+            betap, Beta0, Lao coefficients, or tabulated pprime/ffprime data.
+
+        Raises
+        ------
+        NotImplementedError
+            If the profiles class is not supported by the evolutive solver.
+
+        Notes
+        -----
+        `GeneralPprimeFFprime` profiles are non-parametric, so they have no
+        independent profile parameters (``n_profiles_parameters = 0``) and no
+        ``dIydtheta`` columns are built for them.
         """
-        self.fvac = profiles.fvac
+        self.fvac = profiles.fvac()
 
         self.profiles_type = type(profiles).__name__
 
@@ -3157,6 +3227,59 @@ class nl_solver:
             self.profiles_parameters_vec = np.concatenate(
                 (profiles.alpha, profiles.beta)
             )
+        elif self.profiles_type == "GeneralPprimeFFprime":
+            self.n_profiles_parameters = 0
+            self.profiles_parameters = {
+                "psi_n": profiles.psi_n,
+                "pprime_data": profiles.pprime_data,
+                "ffprime_data": profiles.ffprime_data,
+            }
+            self.profiles_param = None
+            self.profiles_parameters_vec = np.zeros(0)
+        else:
+            raise NotImplementedError(
+                f"Profiles of type '{self.profiles_type}' are not supported by the "
+                "evolutive solver. Supported types are 'ConstrainPaxisIp', "
+                "'ConstrainBetapIp', 'Fiesta_Topeol', 'Lao85' and "
+                "'GeneralPprimeFFprime'."
+            )
+
+    def independent_profiles_parameters(self, profiles: object) -> np.ndarray:
+        """
+        Return the independent profile parameters (theta) of a profiles object.
+
+        These are the parameters with respect to which `dIydtheta` is built, i.e.
+        `profiles_parameters_vec` without the dependent Lao85 terms (if
+        `alpha_logic`/`beta_logic` are used). `get_profiles_values` must have
+        been called first.
+
+        Parameters
+        ----------
+        profiles : FreeGSNKE profiles object
+            Profiles object of the same type as used to initialise the solver.
+
+        Returns
+        -------
+        np.ndarray
+            Vector of the `n_profiles_parameters` independent profile parameters.
+        """
+        if self.profiles_param is not None:
+            return np.array(
+                [
+                    profiles.alpha_m,
+                    profiles.alpha_n,
+                    getattr(profiles, self.profiles_param),
+                ]
+            )
+        if self.n_profiles_parameters == 0:
+            # non-parametric profiles (e.g. GeneralPprimeFFprime)
+            return np.zeros(0)
+        return np.concatenate(
+            (
+                profiles.alpha[: self.n_profiles_parameters_alpha],
+                profiles.beta[: self.n_profiles_parameters_beta],
+            )
+        )
 
     def get_vessel_currents(self, eq: object) -> None:
         """
@@ -3969,14 +4092,18 @@ class nl_solver:
         This method checks whether a dictionary of new profile parameters is supplied.
         If so, it updates both the evolving equilibrium profiles (`self.profiles1`)
         and the auxiliary profiles (`self.profiles2`) accordingly.
-        For profiles of type "Lao85", the internal profile initialization routine is called
-        after updating the parameters. A flag is set to indicate that a change occurred.
+        For profiles that define an `initialize_profile` method (e.g. "Lao85" and
+        "GeneralPprimeFFprime"), it is called after updating the parameters. A flag is
+        set to indicate that a change occurred.
 
         Parameters
         ----------
         profiles_parameters : dict or None, optional
             Dictionary of profile parameters to update. Keys and values should match the
-            attributes of the profile object (see `get_profiles_values` for structure).
+            attributes of the profile object (see `get_profiles_values` for structure),
+            e.g. {"alpha": ..., "beta": ...} for "Lao85" or {"psi_n": ...,
+            "pprime_data": ..., "ffprime_data": ...} for "GeneralPprimeFFprime". The
+            key "fvac" may be used to update the vacuum toroidal field parameter.
             If None, no changes are made and the profiles remain unchanged.
 
         Notes
@@ -3984,14 +4111,21 @@ class nl_solver:
         - Sets `self.profiles_change_flag = 1` if parameters are updated, otherwise 0.
         - Both the main (`profiles1`) and auxiliary (`profiles2`) profiles are updated
         to ensure consistency during timestep calculations.
+        - Array values are copied, so the profiles do not share memory with the
+        input (or with each other).
         """
         self.profiles_change_flag = 0
 
         if profiles_parameters is not None:
             for par in profiles_parameters:
-                setattr(self.profiles1, par, profiles_parameters[par])
-                setattr(self.profiles2, par, profiles_parameters[par])
-            if self.profiles_type == "Lao85":
+                # fvac is stored in "_fvac" ("fvac" is a method of the profiles)
+                attribute = "_fvac" if par == "fvac" else par
+                for profiles in (self.profiles1, self.profiles2):
+                    value = profiles_parameters[par]
+                    if isinstance(value, np.ndarray):
+                        value = np.copy(value)
+                    setattr(profiles, attribute, value)
+            if hasattr(self.profiles1, "initialize_profile"):
                 self.profiles1.initialize_profile()
                 self.profiles2.initialize_profile()
             self.profiles_change_flag = 1
@@ -4099,7 +4233,11 @@ class nl_solver:
         active_voltage_vec : np.ndarray
             Voltages applied to the active coils between ``t`` and ``t + dt_step``.
         profiles_parameters : dict or None, optional
-            Parameters to update the profile model. If None, profiles are unchanged.
+            Parameters to update the profile model (see `check_and_change_profiles`),
+            e.g. {"psi_n": ..., "pprime_data": ..., "ffprime_data": ...} for
+            `GeneralPprimeFFprime` profiles. If None, profiles are unchanged. How the
+            change forces the circuit equations is set by `profiles_forcing` at
+            initialisation.
         plasma_resistivity : float, optional
             New plasma resistivity. If None, resistivity remains unchanged.
         target_relative_tol_currents : float, default=0.005
@@ -4238,7 +4376,7 @@ class nl_solver:
 
         # retrieve the old profile parameter values
         self.get_profiles_values(self.profiles1)
-        old_params = self.profiles_parameters_vec
+        old_params = self.independent_profiles_parameters(self.profiles1)
 
         # check if profiles parameters are being evolved
         # and action the change where necessary
@@ -4251,21 +4389,11 @@ class nl_solver:
         )
         # retrieve the new profile parameter values (if present)
         self.get_profiles_values(self.profiles1)
-        new_params = self.profiles_parameters_vec
+        new_params = self.independent_profiles_parameters(self.profiles1)
 
         # calculate change in profiles across timestep: (profiles(t+dt)-profiles(t))/dt
-        # should be zero if no change
-        if self.profiles_type == "Lao85":
-            old_alphas = old_params[self.profiles_alpha_indices]
-            old_betas = old_params[self.profiles_beta_indices]
-            new_alphas = new_params[self.profiles_alpha_indices]
-            new_betas = new_params[self.profiles_beta_indices]
-            self.dtheta_dt = (
-                np.concatenate((new_alphas, new_betas))
-                - np.concatenate((old_alphas, old_betas))
-            ) / self.dt_step
-        else:
-            self.dtheta_dt = (new_params - old_params) / self.dt_step
+        # should be zero if no change (and is empty for non-parametric profiles)
+        self.dtheta_dt = (new_params - old_params) / self.dt_step
 
         # check if plasma resistivity is being evolved
         # and action the change where necessary
@@ -4273,11 +4401,26 @@ class nl_solver:
             plasma_resistivity,
         )
 
+        # forcing of the linearised circuit equations due to the change in the profiles
+        dtheta_dt = self.dtheta_dt
+        self.dIy_profiles_dt = None
+        if self.profiles_forcing != "jacobian":
+            dtheta_dt = np.zeros_like(self.dtheta_dt)
+        if (
+            self.profiles_forcing == "direct"
+            and self.profiles_change_flag
+            and not no_GS
+        ):
+            self.dIy_profiles_dt = self.calculate_dIy_profiles_dt()
+
         # solves the linearised problem for the currents and assigns
         # results in preparation for the nonlinear calculations
         # Solution and GS equilibrium are assigned to self.trial_currents and self.trial_plasma_psi
         self.set_linear_solution(
-            active_voltage_vec=active_voltage_vec, dtheta_dt=self.dtheta_dt, no_GS=no_GS
+            active_voltage_vec=active_voltage_vec,
+            dtheta_dt=dtheta_dt,
+            no_GS=no_GS,
+            dIy_profiles_dt=self.dIy_profiles_dt,
         )
 
         # check Matrix is still applicable
@@ -4294,13 +4437,8 @@ class nl_solver:
 
             # when not solving GS, evolve the plasma descriptors
             if no_GS:
-                # extract correct profile parameters
-                if self.profiles_type == "Lao85":
-                    new_alphas = new_params[self.profiles_alpha_indices]
-                    new_betas = new_params[self.profiles_beta_indices]
-                    self.profiles_vec = np.concatenate((new_alphas, new_betas))
-                else:
-                    self.profiles_vec = new_params
+                # independent profile parameters at t+dt
+                self.profiles_vec = new_params
 
                 # solve for new descriptors
                 self.plasma_descriptors_vec = self.new_plasma_descriptors(

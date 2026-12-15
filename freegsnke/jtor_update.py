@@ -701,11 +701,21 @@ class Jtor_universal:
         refined_jtor = refined_jtor.reshape(
             -1, self.jtor_refiner.nnx, self.jtor_refiner.nny
         )
+        refined_djtordpsi = self.dJtordpsi.reshape(
+            -1, self.jtor_refiner.nnx, self.jtor_refiner.nny
+        )
+
+        # put to zero the current at refined points outside the LCFS (the profile
+        # functions are evaluated at psi_n clipped to 1 there, which is non-zero
+        # for profiles with current at the boundary)
+        inside_lcfs = (bilinear_psi_interp - self.psi_axis) / (
+            self.psi_bndry - self.psi_axis
+        ) <= 1.0
+        refined_jtor *= inside_lcfs
+        refined_djtordpsi *= inside_lcfs
+
         self.dJtordpsi = self.jtor_refiner.build_from_refined_jtor(
-            self.pure_djtordpsi,
-            self.dJtordpsi.reshape(-1),
-            self.jtor_refiner.nnx,
-            self.jtor_refiner.nny,
+            self.pure_djtordpsi, refined_djtordpsi
         )
 
         self.jtor = self.jtor_refiner.build_from_refined_jtor(
@@ -1307,7 +1317,15 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
 
     Jtor = Jtor_universal.Jtor
 
-    def __init__(self, eq: object, *args: object, **kwargs: object) -> None:
+    def __init__(
+        self,
+        eq: object,
+        *args: object,
+        refine_jtor: bool = False,
+        nnx: int | None = None,
+        nny: int | None = None,
+        **kwargs: object,
+    ) -> None:
         """
         Initialise the general pprime/ffprime current profile.
 
@@ -1317,6 +1335,13 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
             Equilibrium object defining grid geometry and limiter structure.
         *args : object
             Positional arguments passed to the parent profile constructor.
+        refine_jtor : bool, optional
+            If True, enable subgrid refinement of the toroidal current density.
+            This is recommended when p' or FF' is non-zero at the plasma boundary.
+        nnx : int or None, optional
+            Refinement factor in the R-direction (must be even if used).
+        nny : int or None, optional
+            Refinement factor in the Z-direction (must be even if used).
         **kwargs : object
             Keyword arguments passed to the parent profile constructor.
         """
@@ -1326,6 +1351,7 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
 
         self.profile_parameter = []
         self.set_masks(eq=eq)
+        self.select_refinement(eq, refine_jtor, nnx, nny)
 
     def copy(self) -> GeneralPprimeFFprime:
         """

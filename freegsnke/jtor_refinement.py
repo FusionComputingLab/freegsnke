@@ -118,6 +118,7 @@ class Jtor_refiner:
         copy_into(self, obj, "hnnx")
         copy_into(self, obj, "hnny")
         copy_into(self, obj, "nnxy")
+        obj.path = self.path
 
         obj.prepare_for_refinement()
 

@@ -359,9 +359,12 @@ def test_reinitialisation_preserves_dRZdI(create_machine, create_solver):
         np.count_nonzero(saved_drzdi) > 0
     ), "Precondition failed: baseline dRZdI is all zero."
 
+    assert stepping._linearization_limited == bool(stepping.profiles1.flag_limiter)
+    stepping._linearization_limited = not stepping._linearization_limited
     stepping.initialize_from_ICs(eq, profiles)
 
     np.testing.assert_array_equal(stepping.dRZdI, saved_drzdi)
+    assert stepping._linearization_limited == bool(stepping.profiles1.flag_limiter)
 
 
 def test_reinitialisation_preserves_dRZdI_after_mode_removal(

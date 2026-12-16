@@ -835,7 +835,7 @@ class Coil:
 
         try:
             axis = self.plot_nke(axis, show)
-        except:
+        except Exception:
 
             if axis is None:
                 fig = plt.figure()

@@ -217,7 +217,7 @@ def threaded_take(
             try:
                 out.resize(out.size)
                 indices = indices.reshape(-1)
-            except:
+            except Exception:
                 warnings.warn(
                     "Output array has an abnormal data layout. This may affect performance"
                 )
@@ -494,7 +494,7 @@ def threaded_clip(
     try:
         # parallel implementation relies on being able to get a reshaped VIEW of out
         out.resize(k2.shape)
-    except:
+    except Exception:
         warnings.warn(
             "clip could not be performed in parallel due to abnormal data layout of output array"
         )
@@ -617,7 +617,7 @@ for config in (numexpr_set_config, omp_set_config):
     try:
         threadcount = int(config)
         num_threads_set = threadcount > 0
-    except:
+    except Exception:
         pass
     if num_threads_set:
         break

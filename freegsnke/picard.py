@@ -148,7 +148,7 @@ def solve(
                     # Note, a short pause is needed to force drawing update
                     axis.figure.canvas.draw()
                     plt.pause(pause)
-            except:
+            except Exception:
                 pass
 
         # Copy psi to compare at the end

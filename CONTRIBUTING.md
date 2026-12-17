@@ -58,6 +58,12 @@ CI enforces formatting, docstring coverage, notebook output stripping, and unit 
   ```
   Notebook execution checks run in CI once a maintainer applies the `ready-for-final-tests` label.
 
+## Logging
+
+Library modules under `freegsnke/` (excluding `freegsnke/tests/`) must use Python's standard `logging` module rather than direct stdout/stderr writes or root-logger calls (enforced by [freegsnke/tests/test_logging.py](freegsnke/tests/test_logging.py)).
+
+See [docs/user_guide/logging.rst](docs/user_guide/logging.rst) for contributor logging conventions, level guidelines, and `pytest` log-capture details.
+
 ## Building documentation
 
 See [docs/README.md](docs/README.md) for details on building and viewing the documentation.

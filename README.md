@@ -16,6 +16,28 @@
   </p>
 </div>
 
+> [!IMPORTANT]
+> **This is the `freegsnke-jax` branch: FreeGSNKE-JAX**
+>
+> This branch adds FreeGSNKE-JAX (`freegsnke.jaxify`), a [JAX](https://github.com/jax-ml/jax) implementation of the FreeGSNKE static and evolutive Newton-Krylov solvers. The solvers are differentiable end to end, so you can:
+> - take exact gradients of any plasma quantity with respect to coil currents, voltages and profile parameters (implicit differentiation through the solver);
+> - solve static inverse and evolutive inverse problems with gradient-based optimisers;
+> - compute shape sensitivities and virtual circuits;
+> - solve batches of equilibria at once with `jax.vmap`, on CPUs or GPUs.
+>
+> The default (NumPy) FreeGSNKE solvers are unchanged and work as described in the rest of this page. The release that goes with the FreeGSNKE-JAX paper is tagged [`freegsnke-jax-v0p1`](https://github.com/FusionComputingLab/freegsnke/tree/freegsnke-jax-v0p1).
+>
+> **Installing FreeGSNKE-JAX.** Set up an environment as in [Stage one](#stage-one-set-up-a-python-environment) below (Python 3.10 or later), then install from source:
+> ```bash
+> git clone -b freegsnke-jax https://github.com/FusionComputingLab/freegsnke.git
+> cd freegsnke
+> pip install -e .
+> pip install -r requirements-jax.txt
+> ```
+> This installs JAX for CPU. To run on a GPU, install a CUDA-enabled JAX instead (see the [JAX installation instructions](https://docs.jax.dev/en/latest/installation.html)). Double precision is needed: the examples call `jax.config.update("jax_enable_x64", True)` before anything else.
+>
+> **Examples.** Notebooks for the static forward, static inverse, batched static, evolutive forward and evolutive inverse solvers, and for virtual circuits, are in [`examples/freegsnke-jax/`](examples/freegsnke-jax/). Its [README](examples/freegsnke-jax/README.md) lists what each notebook covers and how long it takes to run.
+
 FreeGSNKE (pronounced "free-gee-snake") is a **Python**-based code for **simulating the evolution of free-boundary tokamak plasma equilibria**.
 
 **NOTE:**  We recommended reading this page in its entirety before attempting to install or run FreeGSNKE!
@@ -79,7 +101,7 @@ The low-level `cocos` argument in the current FreeGSNKE G-EQDSK parser is only a
 FreeGSNKE is constantly evolving and so we hope to provide users with more advanced features over time:
 
 **Short term**:
-- [JAX](https://github.com/jax-ml/jax)-ification of the core Newton-Krylov solvers for auto-differentiability.
+- [JAX](https://github.com/jax-ml/jax)-ification of the core Newton-Krylov solvers for auto-differentiability: done on this branch (FreeGSNKE-JAX, see the [notice at the top of this page](#freegsnke-free-boundary-grad-shafranov-newton-krylov-evolve)).
 - Integration with the IMAS data formats. 
 
 **Long term**:
@@ -146,7 +168,7 @@ FreeGSNKE also interfaces with [UDA](https://github.com/ukaea/UDA), for example,
 
 1. Log into your account at https://gitlab.ukaea.uk/ and follow the instructions [here](https://docs.gitlab.com/user/ssh/) to set up an SSH key to communicate with the CCFE GitLab instance.
 2. Establish a connection to the UKAEA VPN.
-3. Set up your envirnoment as in Stage 1 above, then specify the `uda` extra in place of Stage 2:
+3. Set up your environment as in Stage 1 above, then specify the `uda` extra in place of Stage 2:
    ```shell
    pip install freegsnke[uda]
    ```
